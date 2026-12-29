@@ -608,7 +608,7 @@ web_test_show() {
     *)      nginx -t || true ;;
   esac
 }
-web_reload() { systemctl reload "$(web_svc)"; }
+web_reload() { if [[ $(ws) == caddy ]]; then systemctl restart caddy; else systemctl reload "$(web_svc)"; fi; }   # Caddy: admin API is off, so no live reload
 web_apply() { # NAME -> test the config and reload; a config that does not pass stops the install
   web_test || { web_test_show; die "$(web_svc) config test failed for $1"; }
   web_reload
@@ -634,9 +634,14 @@ install_webserver() {
         pkg_update; pkg_install caddy
       fi
       mkdir -p /etc/caddy/conf.d
-      if ! grep -qs 'conf.d/\*.caddy' /etc/caddy/Caddyfile; then   # one file per panel in conf.d, pulled in by the main Caddyfile
+      # One file per panel in conf.d, pulled in by the main Caddyfile. The admin API is switched off: by default it listens on
+      # 127.0.0.1:2019 without authentication, so any local user could reconfigure the web server. Config changes use restart instead.
+      if ! grep -qs 'conf.d/\*.caddy' /etc/caddy/Caddyfile \
+         || { ! grep -qs '^[[:space:]]*admin[[:space:]]' /etc/caddy/Caddyfile && [[ $(grep -cvE '^[[:space:]]*(#|$)' /etc/caddy/Caddyfile) -le 1 ]]; }; then
         [[ -f /etc/caddy/Caddyfile ]] && cp -n /etc/caddy/Caddyfile /etc/caddy/Caddyfile.orig-mcdevs
-        echo 'import /etc/caddy/conf.d/*.caddy' > /etc/caddy/Caddyfile
+        printf '{\n\tadmin off\n}\nimport /etc/caddy/conf.d/*.caddy\n' > /etc/caddy/Caddyfile
+      elif ! grep -qs '^[[:space:]]*admin[[:space:]]' /etc/caddy/Caddyfile; then
+        warn "Your Caddyfile is customised: add  admin off  to its global options block (Caddy's admin API on 127.0.0.1:2019 has no authentication)."
       fi
       usermod -aG "$WEBUSER" caddy   # lets Caddy read PHP-FPM's socket (group www-data, mode 0660)
       svc_on caddy; systemctl restart caddy ;;
@@ -707,6 +712,8 @@ apache_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
     LimitRequestBody 0
     @@SSLPROXY@@
     RequestHeader set X-Forwarded-Proto expr=%{REQUEST_SCHEME}
+    RequestHeader set X-Real-IP expr=%{REMOTE_ADDR}
+    RequestHeader set X-Forwarded-For expr=%{REMOTE_ADDR}
     RewriteEngine On
     RewriteCond %{HTTP:Upgrade} =websocket [NC]
     RewriteRule ^/?(.*) @@WSUP@@/$1 [P,L]
@@ -767,6 +774,7 @@ caddy_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
         max_size 1GB
     }
     reverse_proxy @@UPSTREAM@@ {
+        header_up X-Real-IP {remote_host}
 @@TRANSPORT@@
     }
 }
@@ -1184,7 +1192,7 @@ do_migrate_v2() {
     if [[ $FAMILY == debian ]]; then pkg_install "php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-intl" >/dev/null || true; else pkg_install php-intl >/dev/null || true; fi
     php -m | grep -qix intl || die "Could not install the PHP intl extension. Install it, then run this again."
   fi
-  db=$(sed -n 's/^DB_DATABASE=//p' "$old/.env" | head -1 | tr -d "\"'"); db=${db:-panel}   # only the database NAME is read
+  db=$(as_web sed -n 's/^DB_DATABASE=//p' "$old/.env" | head -1 | tr -d "\"'"); db=${db:-panel}   # only the database NAME is read
   [[ $db =~ ^[A-Za-z0-9_]+$ ]] || die "Unexpected DB_DATABASE value in the panel's environment file."
   command -v mysqldump >/dev/null 2>&1 || die "mysqldump not found, cannot back up the database."
   warn "This replaces Pterodactyl 1.x with ${tag}. The panel is offline for a few minutes; game servers keep running."
@@ -1209,7 +1217,9 @@ do_migrate_v2() {
   mkdir "$new" || early "Could not create $new."
   curl -fsSL "https://github.com/pterodactyl/panel/releases/download/${tag}/panel.tar.gz" | tar -xz -C "$new" || early "Download failed."
   [[ $(ptero_major "$new") == 2 ]] || early "The downloaded archive is not a 2.x release."
-  cp "$old/.env" "$new/.env" || early "Could not copy the environment file."   # same APP_KEY: never run key:generate on an existing panel
+  # Read as the web user, not root: the old directory is writable by it, so a symlink planted there must not make root copy some other file.
+  # Same APP_KEY: never run key:generate on an existing panel.
+  rm -f "$new/.env"; ( umask 077; as_web cat "$old/.env" > "$new/.env" ) && [[ -s $new/.env ]] || early "Could not copy the environment file."
   chmod 600 "$new/.env"; chmod -R 755 "$new"/storage/* "$new"/bootstrap/cache
   chown -R "${WEBUSER}:${WEBUSER}" "$new"
   info "Installing PHP dependencies"
