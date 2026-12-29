@@ -37,3 +37,19 @@ Pterodactyl/Pelican/Wings are Linux-only; the `wsl` option sets up WSL2 + Ubuntu
 
 ## Status
 Written and syntax-checked, **not yet run on a fresh VPS**. Test each panel on a throwaway VPS (Ubuntu 24.04, Debian 12, Rocky 9 at least) before using it on a client server.
+
+## Managing an existing server (`mcdevs-panel`)
+After the first install the script is saved as `/usr/local/sbin/mcdevs-panel`. Running it with no arguments detects what is installed and opens a menu.
+
+- `mcdevs-panel status` - installed panels and whether they are running
+- `mcdevs-panel user add|delete|password|email|2fa|list [pterodactyl|pelican]`
+- `mcdevs-panel update <pterodactyl|pelican|wings|pelican-wings|crafty|pufferpanel|all>`
+- `mcdevs-panel backup`, `mcdevs-panel self-update`
+
+Notes:
+- Install asks for a master admin (username, first/last name, password). Flags: `--admin-user`, `--admin-first`, `--admin-last`; password via prompt or env `MCDEVS_ADMIN_PASS`.
+- Pelican creates its master admin in the browser installer (no CLI first-admin command is documented).
+- Neither Pterodactyl nor Pelican has an artisan command for changing a password or email, so those two actions write to the panel database through its own Laravel bootstrap. Add/delete/2FA use the documented `p:user:*` commands.
+- PufferPanel: only `user add` is documented. Crafty: manage users in its web UI.
+- Ubuntu 26.04: Pterodactyl officially supports PHP 8.2/8.3 only, but 26.04 ships PHP 8.5. Use Pelican (PHP 8.4/8.5) there.
+- A panel that is already installed cannot be installed again (it would reset its keys and database).

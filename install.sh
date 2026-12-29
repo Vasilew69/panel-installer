@@ -3,21 +3,28 @@
 #  Minecraft Devs - Game Panel Installer (Linux)
 #  Panels: Pterodactyl, Pterodactyl Wings, Pelican, Pelican Wings,
 #          Crafty Controller, PufferPanel, AMP
-#  OS:     Ubuntu 22.04/24.04, Debian 11/12, Rocky/AlmaLinux 8/9
+#  OS:     Ubuntu 22.04/24.04/26.04, Debian 11/12, Rocky/AlmaLinux 8/9
 #
 #  Usage:
 #    sudo bash install.sh                      interactive menu
 #    sudo bash install.sh --panels pterodactyl,wings --domain panel.example.com \
 #         --email me@example.com --ssl --firewall --fail2ban --docker \
 #         --java 17,21 --swap 2 --backups --yes          no questions asked
-#    sudo mcdevs-panel update pterodactyl      update a panel (after first install)
+#    sudo mcdevs-panel                         menu: status, users, updates, backups (after first install)
+#    sudo mcdevs-panel status                  show which panels are installed and running
+#    sudo mcdevs-panel user add|delete|password|email|2fa|list [panel]
+#    sudo mcdevs-panel update <panel|wings|all>   update a panel, a Wings daemon, or everything
 #    sudo mcdevs-panel backup                  run a backup now
+#    sudo mcdevs-panel self-update             fetch the newest version of this script
 #
 #  Flags (all optional, anything missing is asked in the menu unless --yes):
 #    --panels LIST        pterodactyl,wings,pelican,pelican-wings,crafty,pufferpanel,amp
 #    --domain D           domain for the first web panel (empty = server IP)
 #    --domain-NAME D      domain for one panel, e.g. --domain-pelican pelican.example.com
-#    --email E            admin email (also used for Let's Encrypt)
+#    --email E            master admin email (also used for Let's Encrypt)
+#    --admin-user U       master admin username (default: admin)
+#    --admin-first N / --admin-last N   master admin first/last name (Pterodactyl)
+#                         password: prompted (empty = generated) or env MCDEVS_ADMIN_PASS
 #    --ssl / --no-ssl     Nginx + free SSL (needs a domain pointed at this server)
 #    --firewall / --no-firewall      UFW (Debian/Ubuntu) or firewalld (Rocky/Alma)
 #    --fail2ban / --no-fail2ban
@@ -73,22 +80,36 @@ want() { # want VAR "question" y|n  -> sets VAR to 1/0 unless a flag already set
   local _want_a; ask _want_a "$2 (y/n)" "$3"
   [[ $_want_a =~ ^[Yy] ]] && _want_r=1 || _want_r=0
 }
+ask_secret() { # ask_secret VAR "question"  -> hidden input, asked twice; empty = ""
+  local _s_v=$1 _s_a="" _s_b=""
+  if (( YES )) || [[ ! -r /dev/tty ]]; then printf -v "$_s_v" '%s' ""; return 0; fi
+  printf '%s (empty = generate one): ' "$2" >/dev/tty; read -rs _s_a </dev/tty || true; printf '\n' >/dev/tty
+  if [[ -n $_s_a ]]; then
+    printf 'Repeat it: ' >/dev/tty; read -rs _s_b </dev/tty || true; printf '\n' >/dev/tty
+    [[ $_s_a == "$_s_b" ]] || die "The two passwords do not match."
+  fi
+  printf -v "$_s_v" '%s' "$_s_a"
+}
 rand_hex() { openssl rand -hex 16; }
 rand_pass() { openssl rand -base64 18 | tr -d '/+=\n'; }
 cred() { printf '%s\n' "$*" >> "$CRED"; chmod 600 "$CRED"; }
 
 # ---------- defaults / flag parsing ----------
 NO_PANELS=0; PANELS=""; ADMIN_EMAIL=""; OPT_SSL=""; OPT_FW=""; OPT_F2B=""; OPT_DOCKER=""; OPT_BACKUP=""
-OPT_JAVA="__ask__"; OPT_SWAP="__ask__"; GAME_PORTS=""; SUBCMD="install"; SUBARG=""
+OPT_JAVA="__ask__"; OPT_SWAP="__ask__"; GAME_PORTS=""; SUBCMD="install"; SUBARG=""; SUBARG2=""
+MASTER_USER=""; MASTER_FIRST=""; MASTER_LAST=""; MASTER_PASS=${MCDEVS_ADMIN_PASS:-}; MASTER_GENERATED=0
+SELF_URL="https://raw.githubusercontent.com/Vasilew69/panel-installer/main/install.sh"
 declare -A DOMAIN=() URL=()
 
 parse_args() {
-  if [[ ${1:-} == update || ${1:-} == backup ]]; then SUBCMD=$1; SUBARG=${2:-}; return 0; fi
+  case ${1:-} in
+    update|backup|status|manage|user|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
+  esac
   while (( $# )); do
     local k=$1 v=""; shift
     if [[ $k == --*=* ]]; then v=${k#*=}; k=${k%%=*}; fi
     case $k in
-      --panels|--domain|--domain-*|--email|--java|--swap|--game-ports)
+      --panels|--domain|--domain-*|--email|--java|--swap|--game-ports|--admin-user|--admin-first|--admin-last)
         if [[ -z $v && $# -gt 0 && ${1:0:2} != -- ]]; then v=$1; shift; fi ;;
     esac
     case $k in
@@ -96,6 +117,9 @@ parse_args() {
       --domain)       DOMAIN[__first]=$v ;;
       --domain-*)     DOMAIN[${k#--domain-}]=$v ;;
       --email)        ADMIN_EMAIL=$v ;;
+      --admin-user)   MASTER_USER=$v ;;
+      --admin-first)  MASTER_FIRST=$v ;;
+      --admin-last)   MASTER_LAST=$v ;;
       --java)         OPT_JAVA=${v//,/ }; [[ $OPT_JAVA == none ]] && OPT_JAVA="" ;;
       --swap)         OPT_SWAP=$v ;;
       --game-ports)   GAME_PORTS=$v ;;
@@ -105,7 +129,7 @@ parse_args() {
       --docker) OPT_DOCKER=1 ;; --no-docker) OPT_DOCKER=0 ;;
       --backups) OPT_BACKUP=1 ;; --no-backups) OPT_BACKUP=0 ;;
       --yes|-y) YES=1 ;;
-      -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
       *) die "Unknown option: $k (try --help)" ;;
     esac
   done
@@ -121,10 +145,10 @@ detect_os() {
   OSID=${ID:-}; OSVER=${VERSION_ID%%.*}; CODENAME=${VERSION_CODENAME:-}
   case $(uname -m) in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) die "Unsupported CPU: $(uname -m)" ;; esac
   case $OSID in
-    ubuntu) FAMILY=debian; [[ $VERSION_ID == 22.04 || $VERSION_ID == 24.04 ]] || warn "Ubuntu $VERSION_ID is untested (22.04/24.04 are supported)." ;;
+    ubuntu) FAMILY=debian; [[ $VERSION_ID == 22.04 || $VERSION_ID == 24.04 || $VERSION_ID == 26.04 ]] || warn "Ubuntu $VERSION_ID is untested (22.04/24.04/26.04 are supported)." ;;
     debian) FAMILY=debian; [[ $OSVER == 11 || $OSVER == 12 ]] || warn "Debian $OSVER is untested (11/12 are supported)." ;;
     rocky|almalinux|rhel|centos) FAMILY=rhel; [[ $OSVER == 8 || $OSVER == 9 ]] || die "Only Rocky/AlmaLinux 8 and 9 are supported." ;;
-    *) die "Unsupported OS: $OSID. Supported: Ubuntu 22.04/24.04, Debian 11/12, Rocky/AlmaLinux 8/9." ;;
+    *) die "Unsupported OS: $OSID. Supported: Ubuntu 22.04/24.04/26.04, Debian 11/12, Rocky/AlmaLinux 8/9." ;;
   esac
   if [[ $FAMILY == debian ]]; then
     WEBUSER=www-data; FPM_SVC="php${PHP_VER}-fpm"; FPM_SOCK="/run/php/php${PHP_VER}-fpm.sock"; REDIS_SVC=redis-server
@@ -171,12 +195,32 @@ validate_panels() {
     case $p in pterodactyl|wings|pelican|pelican-wings|crafty|pufferpanel|amp) ;; *) die "Unknown panel: $p" ;; esac
   done
   [[ -n $PANELS || $NO_PANELS == 1 ]] || die "No panel selected."
+  for p in $PANELS; do
+    is_inst "$p" && die "$p is already installed here. Use 'mcdevs-panel' to manage or update it (a re-install would reset its keys and database)."
+  done
+  if has pterodactyl && [[ $OSID == ubuntu && ${OSVER:-0} -ge 26 ]]; then
+    warn "Ubuntu ${OSVER}: Pterodactyl supports PHP 8.2/8.3 only and this OS ships PHP 8.5. Pelican (PHP 8.4/8.5) is the supported choice here."
+  fi
   if has wings && has pelican-wings; then die "Pterodactyl Wings and Pelican Wings both use ports 8080/2022. Pick one per server."; fi
   local n8080=0; for p in wings pelican-wings pufferpanel amp; do has "$p" && n8080=$((n8080+1)); done
   (( n8080 <= 1 )) || die "Wings, PufferPanel and AMP all default to port 8080. Install them on separate servers."
   if [[ $(systemd-detect-virt 2>/dev/null || true) =~ ^(openvz|lxc)$ ]] && { has wings || has pelican-wings; }; then
     warn "This looks like an OpenVZ/LXC VPS. Docker (needed by Wings) usually does not work there."
   fi
+}
+
+collect_master() { # the first (master) admin account of Pterodactyl / PufferPanel
+  echo "Master admin account (full access to the panel)"
+  [[ -n $MASTER_USER ]] || ask MASTER_USER "  Username" "admin"
+  if has pterodactyl; then   # Pterodactyl's p:user:make needs a first and last name
+    [[ -n $MASTER_FIRST ]] || ask MASTER_FIRST "  First name" "Admin"
+    [[ -n $MASTER_LAST ]]  || ask MASTER_LAST  "  Last name" "User"
+  fi
+  if [[ -z $MASTER_PASS ]]; then ask_secret MASTER_PASS "  Password (min 8 characters)"; fi
+  if [[ -z $MASTER_PASS ]]; then MASTER_PASS=$(rand_pass); MASTER_GENERATED=1; fi
+  [[ $MASTER_USER =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Username may only use letters, digits, . _ - (max 64)."
+  [[ $MASTER_FIRST$MASTER_LAST != *[\"\\\$\`]* ]] || die "Names cannot contain quotes, backslashes, \$ or backticks."
+  (( ${#MASTER_PASS} >= 8 )) || die "The password must be at least 8 characters."
 }
 
 collect_answers() {
@@ -192,6 +236,7 @@ collect_answers() {
   done
   local any_domain=n; for p in "${!DOMAIN[@]}"; do [[ -n ${DOMAIN[$p]} ]] && any_domain=y; done
   [[ -n $ADMIN_EMAIL ]] || ask ADMIN_EMAIL "Admin email (panel admin + SSL notices)" "admin@example.com"
+  if has pterodactyl || has pufferpanel; then collect_master; fi
   if is_web_panel || [[ $any_domain == y ]]; then want OPT_SSL "Install Nginx + free SSL (Let's Encrypt)? needs a domain pointed here" "$any_domain"; else OPT_SSL=0; fi
   want OPT_FW      "Set up the firewall"                                   y
   want OPT_F2B     "Install Fail2ban (blocks SSH brute force)"             y
@@ -228,6 +273,7 @@ confirm_plan() {
   local p; for p in "${!DOMAIN[@]}"; do [[ $p == __first ]] || echo "  Domain $p: ${DOMAIN[$p]:-<server IP>}"; done
   echo "  SSL: $([[ $OPT_SSL == 1 ]] && echo yes || echo no) | Firewall: $([[ $OPT_FW == 1 ]] && echo yes || echo no) | Fail2ban: $([[ $OPT_F2B == 1 ]] && echo yes || echo no) | Docker: $([[ $OPT_DOCKER == 1 ]] && echo yes || echo no)"
   echo "  Java: ${OPT_JAVA:-none} | Swap: ${OPT_SWAP}G | Backups: $([[ $OPT_BACKUP == 1 ]] && echo yes || echo no)"
+  [[ -z $MASTER_USER ]] || echo "  Master admin: ${MASTER_USER}${MASTER_FIRST:+ ($MASTER_FIRST $MASTER_LAST)} <${ADMIN_EMAIL}>"
   echo
   local a; ask a "Start the installation? (y/n)" "y"
   [[ $a =~ ^[Yy] ]] || die "Cancelled."
@@ -266,7 +312,7 @@ install_docker() {
   command -v docker >/dev/null 2>&1 && { svc_on docker; ok "Docker already installed"; return 0; }
   info "Installing Docker"
   if [[ $FAMILY == debian ]]; then
-    curl -fsSL https://get.docker.com | sh >/dev/null
+    curl -fsSL https://get.docker.com | sh >/dev/null || { warn "get.docker.com failed. Using the distro docker.io package instead."; pkg_install docker.io; }
   else
     pkg_install dnf-plugins-core
     dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
@@ -283,8 +329,13 @@ install_java() {
     install -d -m 755 /etc/apt/keyrings
     curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public -o /etc/apt/keyrings/adoptium.asc
     echo "deb [signed-by=/etc/apt/keyrings/adoptium.asc] https://packages.adoptium.net/artifactory/deb ${CODENAME} main" > /etc/apt/sources.list.d/adoptium.list
-    pkg_update
-    for v in $OPT_JAVA; do pkg_install "temurin-${v}-jdk"; done
+    if ! pkg_update; then
+      warn "Adoptium has no repo for '${CODENAME}'. Using the distro OpenJDK packages."
+      rm -f /etc/apt/sources.list.d/adoptium.list; pkg_update || true
+    fi
+    for v in $OPT_JAVA; do
+      pkg_install "temurin-${v}-jdk" 2>/dev/null || pkg_install "openjdk-${v}-jdk-headless" || warn "Java ${v} is not available on ${OSID} ${OSVER}."
+    done
   else
     for v in $OPT_JAVA; do
       if [[ $v == 8 ]]; then pkg_install java-1.8.0-openjdk-headless; else pkg_install "java-${v}-openjdk-headless"; fi
@@ -571,11 +622,11 @@ install_pterodactyl() {
     --cache=redis --session=redis --queue=redis --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 --settings-ui=true >/dev/null
   php artisan p:environment:database --no-interaction --host=127.0.0.1 --port=3306 --database=panel --username=pterodactyl --password="$dbpass" >/dev/null
   php artisan migrate --seed --force >/dev/null
-  adminpass=$(rand_pass)
-  php artisan p:user:make --no-interaction --email="$ADMIN_EMAIL" --username=admin --name-first=Admin --name-last=User --password="$adminpass" --admin=1 >/dev/null
+  adminpass=$MASTER_PASS
+  php artisan p:user:make --no-interaction --email="$ADMIN_EMAIL" --username="$MASTER_USER" --name-first="$MASTER_FIRST" --name-last="$MASTER_LAST" --password="$adminpass" --admin=1 >/dev/null
   php_dir_perms "$dir"
   php_cron_and_queue pteroq "$dir"
-  cred "== Pterodactyl Panel =="; cred "URL: ${URL[pterodactyl]}"; cred "Admin login: admin / ${adminpass}  (email ${ADMIN_EMAIL})"; cred "DB: panel / pterodactyl / ${dbpass}"
+  cred "== Pterodactyl Panel =="; cred "URL: ${URL[pterodactyl]}"; cred "Master admin: ${MASTER_USER} (${MASTER_FIRST} ${MASTER_LAST}, ${ADMIN_EMAIL})  password: $( ((MASTER_GENERATED)) && echo "$adminpass" || echo "the one you typed" )"; cred "DB: panel / pterodactyl / ${dbpass}"
   fw_add 80/tcp 443/tcp
   ok "Pterodactyl Panel ready: ${URL[pterodactyl]}"
 }
@@ -595,7 +646,7 @@ install_pelican() {
   setup_ssl pelican "$dom"
   php_dir_perms "$dir"
   php_cron_and_queue pelican "$dir"
-  cred "== Pelican Panel =="; cred "Finish setup in the browser: ${URL[pelican]}/installer"; cred "DB (choose MariaDB/MySQL in the installer): host 127.0.0.1 port 3306 db pelican user pelican pass ${dbpass}"
+  cred "== Pelican Panel =="; cred "Finish setup in the browser: ${URL[pelican]}/installer  (the installer creates the master admin; use email ${ADMIN_EMAIL}). Add more users later with: mcdevs-panel user add pelican";cred "DB (choose MariaDB/MySQL in the installer): host 127.0.0.1 port 3306 db pelican user pelican pass ${dbpass}"
   fw_add 80/tcp 443/tcp
   ok "Pelican files ready. Open ${URL[pelican]}/installer to finish (create the admin there)."
 }
@@ -686,16 +737,16 @@ install_pufferpanel() {
   fi
   pkg_install pufferpanel
   svc_on pufferpanel
-  pass=$(rand_pass)
-  pufferpanel user add --email "$ADMIN_EMAIL" --name admin --password "$pass" --admin >/dev/null 2>&1 \
-    || warn "Could not create the admin user. Run: pufferpanel user add"
+  pass=$MASTER_PASS
+  pufferpanel user add --email "$ADMIN_EMAIL" --name "$MASTER_USER" --password "$pass" --admin >/dev/null 2>&1 \
+    || warn "Could not create the master user automatically. Run: pufferpanel user add (it asks for the details)"
   cred "== PufferPanel =="
   if [[ -n $dom ]]; then
     nginx_vhost_proxy pufferpanel "$dom" "http://127.0.0.1:8080"; setup_ssl pufferpanel "$dom"; fw_add 80/tcp 443/tcp 5657/tcp
   else
     URL[pufferpanel]="http://${SERVER_IP}:8080"; fw_add 8080/tcp 5657/tcp
   fi
-  cred "URL: ${URL[pufferpanel]}"; cred "Admin login: admin / ${pass}  (email ${ADMIN_EMAIL})"
+  cred "URL: ${URL[pufferpanel]}"; cred "Master admin: ${MASTER_USER} (${ADMIN_EMAIL})  password: $( ((MASTER_GENERATED)) && echo "$pass" || echo "the one you typed" )"
   ok "PufferPanel ready: ${URL[pufferpanel]}"
 }
 
@@ -736,32 +787,250 @@ do_backup() {
   ok "Backup written: $BACKUP_DIR/panel-$ts.tar.gz"
 }
 
-update_php_panel() { # DIR ASSET_REPO QUEUE_SERVICE
-  local dir=$1 repo=$2 q=$3
+update_php_panel() { # KIND(pterodactyl|pelican) DIR ASSET_REPO QUEUE_SERVICE
+  local kind=$1 dir=$2 repo=$3 q=$4
   [[ -d $dir ]] || die "$dir not found. Is it installed?"
   do_backup
   cd "$dir"; php artisan down || true
   curl -fsSL "https://github.com/${repo}/releases/latest/download/panel.tar.gz" | tar -xz
   chmod -R 755 storage/* bootstrap/cache
   COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction -q
-  php artisan view:clear; php artisan config:clear
+  if [[ $kind == pelican ]]; then   # steps from pelican.dev/docs/panel/update
+    php artisan storage:link || true; php artisan optimize:clear; php artisan filament:optimize || true
+  else                              # steps from docs.pterodactyl.io/docs/panel/updating
+    php artisan view:clear; php artisan config:clear
+  fi
   php artisan migrate --seed --force
   chown -R "${WEBUSER}:${WEBUSER}" "$dir"
   php artisan queue:restart; systemctl restart "$q" || true; php artisan up
 }
 
-do_update() {
-  case $SUBARG in
-    pterodactyl)   update_php_panel /var/www/pterodactyl pterodactyl/panel pteroq-queue ;;
-    pelican)       update_php_panel /var/www/pelican pelican-dev/panel pelican-queue ;;
-    wings)         systemctl stop wings; curl -fsSL -o /usr/local/bin/wings "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_${ARCH}"; chmod u+x /usr/local/bin/wings; systemctl start wings ;;
-    pelican-wings) systemctl stop wings; curl -fsSL -o /usr/local/bin/wings "https://github.com/pelican-dev/wings/releases/latest/download/wings_linux_${ARCH}"; chmod u+x /usr/local/bin/wings; systemctl start wings ;;
+wings_repo() { # which Wings is installed: Pelican's unit file says "Pelican"
+  if grep -qi pelican /etc/systemd/system/wings.service 2>/dev/null; then echo pelican-dev/wings; else echo pterodactyl/wings; fi
+}
+
+update_wings() {
+  [[ -x /usr/local/bin/wings ]] || die "Wings is not installed."
+  local repo tmp; repo=$(wings_repo); tmp=$(mktemp)
+  info "Downloading ${repo} for ${ARCH}"
+  curl -fsSL -o "$tmp" "https://github.com/${repo}/releases/latest/download/wings_linux_${ARCH}"
+  systemctl stop wings 2>/dev/null || true
+  install -m 755 "$tmp" /usr/local/bin/wings; rm -f "$tmp"
+  systemctl start wings 2>/dev/null || warn "Wings did not start (no config.yml yet?). Check: systemctl status wings"
+}
+
+update_one() { # NAME
+  case $1 in
+    pterodactyl)   update_php_panel pterodactyl /var/www/pterodactyl pterodactyl/panel pteroq-queue ;;
+    pelican)       update_php_panel pelican /var/www/pelican pelican-dev/panel pelican-queue ;;
+    wings|pelican-wings) update_wings ;;
     crafty)        local h=/var/opt/minecraft/crafty; systemctl stop crafty; runuser -u crafty -- git -C "$h/crafty-4" pull -q; runuser -u crafty -- "$h/.venv/bin/pip" install -q -r "$h/crafty-4/requirements.txt"; systemctl start crafty ;;
     pufferpanel)   if [[ $FAMILY == debian ]]; then apt-get update -qq && apt-get install -y -qq --only-upgrade pufferpanel; else dnf upgrade -y -q pufferpanel; fi ;;
-    amp)           warn "Update AMP from its own web panel (Instances > Update) or with: ampinstmgr upgradeall" ; return 0 ;;
-    *) die "Usage: mcdevs-panel update pterodactyl|pelican|wings|pelican-wings|crafty|pufferpanel" ;;
+    amp)           warn "Update AMP from its own web panel (Instances > Update) or with: ampinstmgr upgradeall"; return 0 ;;
+    *) die "Usage: mcdevs-panel update pterodactyl|pelican|wings|pelican-wings|crafty|pufferpanel|all" ;;
   esac
-  ok "Updated $SUBARG"
+  ok "Updated $1"
+}
+
+do_update() {
+  if [[ $SUBARG == all ]]; then
+    detect_installed
+    (( ${#INSTALLED[@]} )) || die "Nothing installed here."
+    local p; for p in "${INSTALLED[@]}"; do update_one "$p"; done
+  else
+    update_one "$SUBARG"
+  fi
+}
+
+# ---------- detect what is installed ----------
+INSTALLED=()
+is_inst() { # is_inst NAME
+  case $1 in
+    pterodactyl)   [[ -f /var/www/pterodactyl/artisan ]] ;;
+    pelican)       [[ -f /var/www/pelican/artisan ]] ;;
+    wings)         [[ -x /usr/local/bin/wings ]] && ! grep -qi pelican /etc/systemd/system/wings.service 2>/dev/null ;;
+    pelican-wings) [[ -x /usr/local/bin/wings ]] && grep -qi pelican /etc/systemd/system/wings.service 2>/dev/null ;;
+    crafty)        [[ -d /var/opt/minecraft/crafty/crafty-4 ]] ;;
+    pufferpanel)   command -v pufferpanel >/dev/null 2>&1 ;;
+    amp)           command -v ampinstmgr >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+detect_installed() {
+  INSTALLED=(); local e n
+  for e in "${LABELS[@]}"; do n=${e%%|*}; if is_inst "$n"; then INSTALLED+=("$n"); fi; done
+}
+svc_state() { systemctl is-active "$1" 2>/dev/null || true; }
+
+show_status() {
+  detect_installed
+  echo; echo "${CW}Installed on this server${C0}"
+  if (( ! ${#INSTALLED[@]} )); then echo "  nothing detected (no panel from this installer)"; return 0; fi
+  local p st
+  for p in "${INSTALLED[@]}"; do
+    case $p in
+      pterodactyl)   st="queue:$(svc_state pteroq-queue)" ;;
+      pelican)       st="queue:$(svc_state pelican-queue)" ;;
+      wings|pelican-wings) st="wings:$(svc_state wings)" ;;
+      crafty)        st="crafty:$(svc_state crafty)" ;;
+      pufferpanel)   st="pufferpanel:$(svc_state pufferpanel)" ;;
+      amp)           st="ampinstmgr present" ;;
+    esac
+    printf '  %-14s %s\n' "$p" "$st"
+  done
+  echo "  shared:        nginx:$(svc_state nginx) db:$(svc_state "$MARIA_SVC") redis:$(svc_state "$REDIS_SVC") docker:$(svc_state docker)"
+}
+
+# ---------- user management (commands from docs.pterodactyl.io / pelican.dev artisan pages) ----------
+php_dir() { case $1 in pterodactyl) echo /var/www/pterodactyl ;; pelican) echo /var/www/pelican ;; *) return 1 ;; esac; }
+as_web() { runuser -u "$WEBUSER" -- "$@"; }
+artisan() { local d; d=$(php_dir "$1"); shift; ( cd "$d" && as_web php artisan "$@" ); }
+
+pick_target() { # pick_target PANEL...   -> sets TARGET (uses SUBARG2 if it names one of them)
+  local c=() p; for p in "$@"; do is_inst "$p" && c+=("$p"); done
+  (( ${#c[@]} )) || die "None of these is installed here: $*"
+  if [[ -n $SUBARG2 && " ${c[*]} " == *" $SUBARG2 "* ]]; then TARGET=$SUBARG2
+  elif (( ${#c[@]} == 1 )); then TARGET=${c[0]}
+  else ask TARGET "Which panel? (${c[*]})" "${c[0]}"; [[ " ${c[*]} " == *" $TARGET "* ]] || die "Invalid panel: $TARGET"; fi
+}
+
+# direct DB access through the panel's own Laravel bootstrap. Values travel in the environment, never in the code.
+# Neither panel ships an artisan command to change a password or email (confirmed in their docs), so this is the only CLI route.
+php_db() { # php_db PANEL ACTION  (env: MC_IDENT MC_VALUE)
+  local d; d=$(php_dir "$1")
+  as_web env MC_DIR="$d" MC_ACTION="$2" MC_IDENT="${MC_IDENT:-}" MC_VALUE="${MC_VALUE:-}" php -r '
+    chdir(getenv("MC_DIR"));
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $db = Illuminate\Support\Facades\DB::table("users");
+    $a = getenv("MC_ACTION");
+    if ($a === "list") { foreach ($db->orderBy("id")->get(["id","username","email"]) as $u) { echo $u->id . "  " . $u->username . "  " . $u->email . "\n"; } exit(0); }
+    $q = Illuminate\Support\Facades\DB::table("users")->where("email", getenv("MC_IDENT"))->orWhere("username", getenv("MC_IDENT"));
+    if ($q->count() !== 1) { fwrite(STDERR, "Exactly one user must match that email/username.\n"); exit(2); }
+    $v = getenv("MC_VALUE");
+    if ($a === "password") { $q->update(["password" => Illuminate\Support\Facades\Hash::make($v)]); }
+    elseif ($a === "email") { $q->update(["email" => $v]); }
+    else { exit(3); }
+    echo "done\n";'
+}
+
+user_add() {
+  pick_target pterodactyl pelican pufferpanel
+  if [[ $TARGET == pufferpanel ]]; then info "PufferPanel asks for the details itself:"; pufferpanel user add; return 0; fi
+  local email user first="" last="" adm pass gen=0 a
+  ask email "Email" ""; [[ $email == ?*@?*.?* ]] || die "That is not a valid email."
+  ask user "Username" "${email%%@*}"; [[ $user =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Username may only use letters, digits, . _ - (max 64)."
+  if [[ $TARGET == pterodactyl ]]; then
+    ask first "First name" "User"; ask last "Last name" "Account"
+    [[ $first$last != *[\"\\\$\`]* ]] || die "Names cannot contain quotes, backslashes, \$ or backticks."
+  fi
+  ask a "Administrator with full access? (y/n)" "n"; [[ $a =~ ^[Yy] ]] && adm=1 || adm=0
+  ask_secret pass "Password (min 8 characters)"
+  if [[ -z $pass ]]; then pass=$(rand_pass); gen=1; fi
+  (( ${#pass} >= 8 )) || die "The password must be at least 8 characters."
+  local args=(p:user:make --no-interaction --email="$email" --username="$user" --password="$pass" --admin="$adm")
+  [[ $TARGET == pterodactyl ]] && args+=(--name-first="$first" --name-last="$last")
+  if artisan "$TARGET" "${args[@]}" >/dev/null; then
+    ok "User '$user' created on $TARGET (admin: $([[ $adm == 1 ]] && echo yes || echo no))"
+    (( gen )) && echo "  Generated password: $pass   (shown once, copy it now)"
+  else
+    warn "Automatic creation failed. Starting the panel's own prompt instead:"
+    artisan "$TARGET" p:user:make
+  fi
+}
+
+user_list() { pick_target pterodactyl pelican; MC_IDENT="" php_db "$TARGET" list; }
+
+user_password() {
+  pick_target pterodactyl pelican
+  local who pass gen=0
+  ask who "Email or username of the user" ""; [[ -n $who ]] || die "No user given."
+  ask_secret pass "New password (min 8 characters)"
+  if [[ -z $pass ]]; then pass=$(rand_pass); gen=1; fi
+  (( ${#pass} >= 8 )) || die "The password must be at least 8 characters."
+  MC_IDENT=$who MC_VALUE=$pass php_db "$TARGET" password >/dev/null || die "Password not changed."
+  ok "Password changed for '$who'"; (( gen )) && echo "  Generated password: $pass   (shown once, copy it now)"
+  return 0
+}
+
+user_email() {
+  pick_target pterodactyl pelican
+  local who new
+  ask who "Current email or username" ""; ask new "New email" ""
+  [[ -n $who && $new == ?*@?*.?* ]] || die "Need a user and a valid new email."
+  MC_IDENT=$who MC_VALUE=$new php_db "$TARGET" email >/dev/null || die "Email not changed."
+  ok "Email of '$who' is now $new"
+}
+
+user_delete() {
+  pick_target pterodactyl pelican
+  local who; ask who "Email or username to delete" ""; [[ -n $who ]] || die "No user given."
+  artisan "$TARGET" p:user:delete --user="$who"
+}
+
+user_2fa() {
+  pick_target pterodactyl pelican
+  local who; ask who "Email of the user to switch 2FA off for" ""; [[ -n $who ]] || die "No email given."
+  artisan "$TARGET" p:user:disable2fa --email="$who"
+}
+
+do_user() {
+  case $SUBARG in
+    add) user_add ;; list) user_list ;; password) user_password ;; email) user_email ;;
+    delete) user_delete ;; 2fa) user_2fa ;;
+    *) die "Usage: mcdevs-panel user add|delete|password|email|2fa|list [pterodactyl|pelican]" ;;
+  esac
+}
+
+# ---------- menu when something is already installed ----------
+manage_menu() {
+  local c
+  while true; do
+    show_status
+    cat <<EOF
+
+${CW}What do you want to do?${C0}
+  1) Add a user
+  2) Change a user's password
+  3) Change a user's email
+  4) Delete a user
+  5) Turn off a user's 2FA
+  6) List users
+  7) Update a panel / Wings
+  8) Back up now
+  9) Install another panel
+  0) Quit
+EOF
+    ask c "Choice" "0"
+    SUBARG2=""
+    case $c in
+      1) SUBARG=add; ( do_user ) || true ;;
+      2) SUBARG=password; ( do_user ) || true ;;
+      3) SUBARG=email; ( do_user ) || true ;;
+      4) SUBARG=delete; ( do_user ) || true ;;
+      5) SUBARG=2fa; ( do_user ) || true ;;
+      6) SUBARG=list; ( do_user ) || true ;;
+      7) ask SUBARG "Update which? (${INSTALLED[*]} all)" "all"; ( do_update ) || true ;;
+      8) ( do_backup ) || true ;;
+      9) return 1 ;;
+      *) return 0 ;;
+    esac
+    (( YES )) && return 0
+    [[ -r /dev/tty ]] || return 0
+    echo
+  done
+}
+
+install_self() { # make 'mcdevs-panel' available even when started with: bash <(curl ...)
+  if [[ -f $0 && $0 != "$SELF_PATH" ]]; then install -m 755 "$0" "$SELF_PATH" 2>/dev/null && return 0; fi
+  [[ -x $SELF_PATH ]] || { curl -fsSL "$SELF_URL" -o "$SELF_PATH" 2>/dev/null && chmod 755 "$SELF_PATH" || warn "Could not install the mcdevs-panel command."; }
+}
+
+self_update() {
+  local tmp; tmp=$(mktemp)
+  curl -fsSL "$SELF_URL" -o "$tmp"; bash -n "$tmp" || die "Downloaded script has a syntax error, keeping the old one."
+  install -m 755 "$tmp" "$SELF_PATH"; rm -f "$tmp"; ok "mcdevs-panel updated"
 }
 
 # ---------- summary ----------
@@ -782,15 +1051,27 @@ summary() {
   echo "------------------------------------------------------------"
   echo "Logins and DB passwords: $CRED  (root only, delete after saving them)"
   echo "Install log:             $LOG"
-  [[ -f $SELF_PATH ]] && echo "Update later:            mcdevs-panel update <panel>   |  Backup now: mcdevs-panel backup"
+  [[ -x $SELF_PATH ]] && echo "Manage later:            mcdevs-panel   (users, updates, backups, status)"
+  return 0
 }
 
 # ---------- main ----------
 main() {
   parse_args "$@"
   detect_os
-  case $SUBCMD in backup) do_backup; exit 0 ;; update) do_update; exit 0 ;; esac
+  case $SUBCMD in
+    backup) do_backup; exit 0 ;;
+    update) do_update; exit 0 ;;
+    status) show_status; exit 0 ;;
+    user)   do_user; exit 0 ;;
+    self-update) self_update; exit 0 ;;
+    manage) banner; manage_menu || true; exit 0 ;;
+  esac
   banner
+  detect_installed
+  if (( ${#INSTALLED[@]} )) && [[ -z $PANELS && $NO_PANELS == 0 ]] && (( ! YES )) && [[ -r /dev/tty ]]; then
+    manage_menu && exit 0   # returns 1 only when the user picked "install another panel"
+  fi
   choose_panels; validate_panels; collect_answers; confirm_plan
   mkdir -p "$(dirname "$LOG")"; exec > >(tee -a "$LOG") 2>&1
   touch "$CRED"; chmod 600 "$CRED"   # append, never wipe logins from an earlier run
@@ -809,7 +1090,7 @@ main() {
   has amp           && install_amp
   setup_firewall
   setup_fail2ban
-  [[ -f $0 ]] && install -m 755 "$0" "$SELF_PATH" 2>/dev/null || true
+  install_self
   install_backup_job
   summary
 }
