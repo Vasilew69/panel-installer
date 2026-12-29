@@ -16,6 +16,7 @@
 #    sudo mcdevs-panel plugin list|install|update|disable|uninstall [id]   Pelican plugins
 #    sudo mcdevs-panel uninstall <panel>       remove one panel (asks you to type its name; backs up first)
 #    sudo mcdevs-panel update <panel|wings|all>   update a panel, a Wings daemon, or everything
+#    sudo mcdevs-panel migrate-v2              move an installed Pterodactyl 1.x panel to 2.x (backs up, keeps 1.x for rollback)
 #    sudo mcdevs-panel backup                  run a backup now
 #    sudo mcdevs-panel self-update             fetch the newest version of this script
 #
@@ -27,7 +28,8 @@
 #    --admin-user U       master admin username (default: admin)
 #    --admin-first N / --admin-last N   master admin first/last name (Pterodactyl)
 #                         password: prompted (empty = generated) or env MCDEVS_ADMIN_PASS
-#    --ssl / --no-ssl     Nginx + free SSL (needs a domain pointed at this server)
+#    --webserver W        nginx (default), apache or caddy. Apache/Caddy: Ubuntu/Debian only
+#    --ssl / --no-ssl     free SSL (Let's Encrypt; Caddy does it itself). Needs a domain pointed at this server
 #    --firewall / --no-firewall      UFW (Debian/Ubuntu) or firewalld (Rocky/Alma)
 #    --fail2ban / --no-fail2ban
 #    --docker / --no-docker          Docker is always installed when Wings is selected
@@ -107,7 +109,7 @@ declare -A DOMAIN=() URL=()
 
 parse_args() {
   case ${1:-} in
-    update|backup|status|manage|user|plugin|uninstall|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
+    update|migrate-v2|backup|status|manage|user|plugin|uninstall|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
   esac
   while (( $# )); do
     local k=$1 v=""; shift
@@ -117,6 +119,7 @@ parse_args() {
         if [[ -z $v && $# -gt 0 && ${1:0:2} != -- ]]; then v=$1; shift; fi ;;
     esac
     case $k in
+      --webserver)    WEBSERVER=$v ;;
       --panels)       PANELS=${v//,/ }; if [[ $PANELS == none ]]; then PANELS=""; NO_PANELS=1; fi ;;
       --domain)       DOMAIN[__first]=$v ;;
       --domain-*)     DOMAIN[${k#--domain-}]=$v ;;
@@ -170,9 +173,9 @@ is_web_panel(){ has pterodactyl || has pelican; }
 
 # ---------- interactive menu ----------
 LABELS=(
-  "pterodactyl|Pterodactyl Panel  - web panel (Nginx, PHP, MariaDB, Redis)"
+  "pterodactyl|Pterodactyl Panel  - web panel (Nginx/Apache/Caddy, PHP, MariaDB, Redis)"
   "wings|Pterodactyl Wings  - node daemon (Docker)"
-  "pelican|Pelican Panel      - Pterodactyl successor (Nginx, PHP, MariaDB, Redis)"
+  "pelican|Pelican Panel      - Pterodactyl successor (Nginx/Apache/Caddy, PHP, MariaDB, Redis)"
   "pelican-wings|Pelican Wings      - node daemon for Pelican (Docker)"
   "crafty|Crafty Controller  - Minecraft panel (Python, no Docker)"
   "pufferpanel|PufferPanel      - lightweight panel"
@@ -241,7 +244,13 @@ collect_answers() {
   local any_domain=n; for p in "${!DOMAIN[@]}"; do [[ -n ${DOMAIN[$p]} ]] && any_domain=y; done
   [[ -n $ADMIN_EMAIL ]] || ask ADMIN_EMAIL "Admin email (panel admin + SSL notices)" "admin@example.com"
   if has pterodactyl || has pufferpanel; then collect_master; fi
-  if is_web_panel || [[ $any_domain == y ]]; then want OPT_SSL "Install Nginx + free SSL (Let's Encrypt)? needs a domain pointed here" "$any_domain"; else OPT_SSL=0; fi
+  if is_web_panel || [[ $any_domain == y ]]; then
+    [[ -n $WEBSERVER ]] || { (( YES )) && WEBSERVER=nginx || ask WEBSERVER "Web server (nginx apache caddy)" "nginx"; }
+    WEBSERVER=${WEBSERVER:-nginx}
+    [[ $WEBSERVER =~ ^(nginx|apache|caddy)$ ]] || die "--webserver must be nginx, apache or caddy."
+    [[ $WEBSERVER == nginx || $FAMILY == debian ]] || die "Apache and Caddy are only supported on Ubuntu/Debian here. Use nginx on Rocky/AlmaLinux."
+    want OPT_SSL "Get free SSL (Let's Encrypt) for the domain? needs a domain pointed here" "$any_domain"
+  else OPT_SSL=0; fi
   want OPT_FW      "Set up the firewall"                                   y
   want OPT_F2B     "Install Fail2ban (blocks SSH brute force)"             y
   if has wings || has pelican-wings; then OPT_DOCKER=1; else want OPT_DOCKER "Install Docker (for Minecraft/other game containers)" n; fi
@@ -414,8 +423,8 @@ install_nginx() {
 
 install_php_stack() {
   (( WEB_READY )) && return 0
-  info "Installing PHP ${PHP_VER}, MariaDB, Redis, Nginx, Composer (takes a few minutes)"
-  install_nginx
+  info "Installing PHP ${PHP_VER}, MariaDB, Redis, $(ws), Composer (takes a few minutes)"
+  install_webserver
   if [[ $FAMILY == debian ]]; then
     php_candidate() { apt-cache policy "php${1}-fpm" 2>/dev/null | grep -q 'Candidate: [0-9]'; }
     if ! php_candidate "$PHP_VER"; then
@@ -432,7 +441,7 @@ install_php_stack() {
       # Newer/unsupported release (e.g. Ubuntu 26.04): the PHP repos have no PHP 8.3 for it. Use the PHP the distro ships.
       local dv; dv=$(apt-cache depends php-fpm 2>/dev/null | grep -o 'php[0-9]\.[0-9]*-fpm' | head -1 | sed 's/^php//; s/-fpm$//')
       [[ -n $dv ]] || die "No PHP 8.2+ package found for ${OSID} ${OSVER}. Use Ubuntu 22.04/24.04 or Debian 11/12."
-      warn "PHP ${PHP_VER} is not available on ${OSID} ${OSVER}. Using the distro PHP ${dv} instead (panel compatibility not guaranteed, Pterodactyl officially supports 8.1-8.3)."
+      warn "PHP ${PHP_VER} is not available on ${OSID} ${OSVER}. Using the distro PHP ${dv} instead (panel compatibility not guaranteed, Pterodactyl 2.x needs PHP 8.3+, Pelican 8.2+)."
       PHP_VER=$dv; FPM_SVC="php${PHP_VER}-fpm"; FPM_SOCK="/run/php/php${PHP_VER}-fpm.sock"
     fi
     local ext; local pk=()
@@ -446,6 +455,9 @@ install_php_stack() {
     if [[ $(getenforce 2>/dev/null || echo Disabled) == Enforcing ]]; then
       setsebool -P httpd_can_network_connect 1 httpd_can_network_connect_db 1 httpd_execmem 1 >/dev/null 2>&1 || true
     fi
+  fi
+  if [[ $(ws) != nginx && $FAMILY == debian ]]; then   # nginx passes these limits itself (PHP_VALUE); Apache/Caddy rely on PHP-FPM
+    printf 'upload_max_filesize = 100M\npost_max_size = 100M\n' > "/etc/php/${PHP_VER}/fpm/conf.d/99-mcdevs-uploads.ini"
   fi
   svc_on "$MARIA_SVC" "$REDIS_SVC" "$FPM_SVC"
   if ! command -v composer >/dev/null 2>&1; then
@@ -476,6 +488,20 @@ take_listen() { # take_listen DOMAIN -> sets LISTEN_DIR
   DEFAULT_TAKEN=1; LISTEN_DIR="listen 80 default_server;"
 }
 
+# Newest STABLE release tag of a GitHub repo (skips -beta/-rc). GitHub's "latest" badge is set by hand and can lag:
+# Pterodactyl kept it on 1.15.3 after 2.0.0 was out. MAJOR (optional, e.g. 1) limits the search to that major version.
+latest_tag() { # REPO [MAJOR]
+  curl -fsSL "https://api.github.com/repos/$1/releases?per_page=100" 2>/dev/null \
+    | grep -o '"tag_name": *"[^"]*"' | sed 's/.*"\(v[^"]*\)"$/\1/' \
+    | grep -E "^v${2:-[0-9]+}\.[0-9]+\.[0-9]+$" | sort -V | tail -1 || true
+}
+release_url() { # REPO ASSET [MAJOR] - download URL of the newest stable release; falls back to GitHub "latest" if the API is unreachable
+  local tag; tag=$(latest_tag "$1" "${3:-}")
+  if [[ -n $tag ]]; then echo "https://github.com/$1/releases/download/${tag}/$2"; else echo "https://github.com/$1/releases/latest/download/$2"; fi
+}
+# Major version of an installed Pterodactyl panel (reads config/app.php), empty if unknown.
+ptero_major() { sed -n "s/.*'version' => '\([0-9]*\)\..*/\1/p" "$1/config/app.php" 2>/dev/null | head -1; }
+
 nginx_vhost_php() { # NAME ROOT DOMAIN
   local name=$1 root=$2 dom=$3 lis; take_listen "$dom"; lis=$LISTEN_DIR
   cat > "$(nginx_conf_path "$name")" <<'EOF'
@@ -492,7 +518,7 @@ server {
     sendfile off;
 
     location / { try_files $uri $uri/ /index.php?$query_string; }
-
+@@ASSETS@@
     location ~ \.php$ {
         fastcgi_split_path_info ^(.+\.php)(/.+)$;
         fastcgi_pass unix:@@FPM_SOCK@@;
@@ -512,7 +538,9 @@ server {
     location ~ /\.ht { deny all; }
 }
 EOF
-  sed -i "s|@@LISTEN@@|${lis}|; s|@@SERVER_NAME@@|${dom:-_}|; s|@@ROOT@@|${root}|; s|@@NAME@@|${name}|; s|@@FPM_SOCK@@|${FPM_SOCK}|" "$(nginx_conf_path "$name")"
+  # Pterodactyl 2.x publishes theme/extension files in public/assets: serve them as plain files, never through PHP.
+  local assets=""; [[ $name == pterodactyl ]] && assets=$'\n    location ^~ /assets/ {\n        location ~ /\\\\. { deny all; }\n        try_files $uri =404;\n    }\n'
+  sed -i "s|@@ASSETS@@|${assets//$'\n'/\\n}|; s|@@LISTEN@@|${lis}|; s|@@SERVER_NAME@@|${dom:-_}|; s|@@ROOT@@|${root}|; s|@@NAME@@|${name}|; s|@@FPM_SOCK@@|${FPM_SOCK}|" "$(nginx_conf_path "$name")"
   nginx -t >/dev/null 2>&1 || { nginx -t; die "Nginx config test failed for $name"; }
   systemctl reload nginx
 }
@@ -544,6 +572,219 @@ EOF
   systemctl reload nginx
 }
 
+# ---------- web server choice (nginx | apache | caddy) ----------
+# nginx works on every supported OS. Apache and Caddy are Ubuntu/Debian only. Apache talks to the same PHP-FPM as nginx
+# (proxy_fcgi); Caddy gets its own free certificates automatically, so it never uses certbot.
+WEBSERVER=""
+WEBSERVER_READY=0
+ws()       { echo "${WEBSERVER:-nginx}"; }
+web_svc()  { case $(ws) in apache) echo apache2 ;; caddy) echo caddy ;; *) echo nginx ;; esac; }
+web_conf_path() { # NAME
+  case $(ws) in
+    apache) echo "/etc/apache2/sites-available/mcdevs-$1.conf" ;;
+    caddy)  echo "/etc/caddy/conf.d/mcdevs-$1.caddy" ;;
+    *)      nginx_conf_path "$1" ;;
+  esac
+}
+detect_webserver() { # which web server hosts the panels this script already installed (empty = none yet)
+  [[ -n $WEBSERVER ]] && return 0
+  if compgen -G "/etc/caddy/conf.d/mcdevs-*.caddy" >/dev/null; then WEBSERVER=caddy
+  elif compgen -G "/etc/apache2/sites-available/mcdevs-*.conf" >/dev/null; then WEBSERVER=apache
+  elif compgen -G "/etc/nginx/conf.d/mcdevs-*.conf" >/dev/null; then WEBSERVER=nginx
+  fi
+  return 0
+}
+web_test() { # true if the web server accepts its config
+  case $(ws) in
+    apache) apachectl configtest >/dev/null 2>&1 ;;
+    caddy)  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 ;;
+    *)      nginx -t >/dev/null 2>&1 ;;
+  esac
+}
+web_test_show() {
+  case $(ws) in
+    apache) apachectl configtest || true ;;
+    caddy)  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile || true ;;
+    *)      nginx -t || true ;;
+  esac
+}
+web_reload() { systemctl reload "$(web_svc)"; }
+web_apply() { # NAME -> test the config and reload; a config that does not pass stops the install
+  web_test || { web_test_show; die "$(web_svc) config test failed for $1"; }
+  web_reload
+}
+
+install_webserver() {
+  (( WEBSERVER_READY )) && return 0
+  case $(ws) in
+    nginx) install_nginx ;;
+    apache)
+      [[ $FAMILY == debian ]] || die "Apache is only supported on Ubuntu/Debian here. Use --webserver nginx on Rocky/AlmaLinux."
+      command -v apache2 >/dev/null 2>&1 || { info "Installing Apache"; pkg_install apache2; }
+      a2enmod proxy proxy_fcgi proxy_http proxy_wstunnel rewrite headers setenvif ssl >/dev/null
+      a2dissite 000-default >/dev/null 2>&1 || true
+      svc_on apache2 ;;
+    caddy)
+      [[ $FAMILY == debian ]] || die "Caddy is only supported on Ubuntu/Debian here. Use --webserver nginx on Rocky/AlmaLinux."
+      if ! command -v caddy >/dev/null 2>&1; then
+        info "Installing Caddy"
+        pkg_install debian-keyring debian-archive-keyring apt-transport-https curl gnupg
+        curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+        curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+        pkg_update; pkg_install caddy
+      fi
+      mkdir -p /etc/caddy/conf.d
+      if ! grep -qs 'conf.d/\*.caddy' /etc/caddy/Caddyfile; then   # one file per panel in conf.d, pulled in by the main Caddyfile
+        [[ -f /etc/caddy/Caddyfile ]] && cp -n /etc/caddy/Caddyfile /etc/caddy/Caddyfile.orig-mcdevs
+        echo 'import /etc/caddy/conf.d/*.caddy' > /etc/caddy/Caddyfile
+      fi
+      usermod -aG "$WEBUSER" caddy   # lets Caddy read PHP-FPM's socket (group www-data, mode 0660)
+      svc_on caddy; systemctl restart caddy ;;
+  esac
+  WEBSERVER_READY=1
+}
+
+# Fill @@KEY@@ placeholders without sed: values here contain backslashes and slashes, and sed would mangle them.
+fill() { # fill TEMPLATE KEY VALUE [KEY VALUE ...]
+  local t=$1; shift
+  shopt -u patsub_replacement 2>/dev/null || true
+  while (( $# )); do t=${t//"@@$1@@"/$2}; shift 2; done
+  printf '%s\n' "$t"
+}
+
+apache_vhost_php() { # NAME ROOT DOMAIN
+  local name=$1 root=$2 dom=$3 assets="" sn=""; take_listen "$dom"
+  [[ -n $dom ]] && sn="ServerName $dom"
+  if [[ $name == pterodactyl ]]; then assets=$(cat <<'EOF'
+    <Directory "@@ROOT@@/public/assets">
+        AllowOverride None
+        <FilesMatch "\.php$">
+            SetHandler None
+        </FilesMatch>
+        <FilesMatch "^\.">
+            Require all denied
+        </FilesMatch>
+    </Directory>
+EOF
+); fi
+  local tpl; tpl=$(cat <<'EOF'
+# Managed by Minecraft Devs panel installer
+<VirtualHost *:80>
+    @@SERVERNAME@@
+    DocumentRoot "@@ROOT@@/public"
+    DirectoryIndex index.php
+    AllowEncodedSlashes On
+    LimitRequestBody 104857600
+    ProxyTimeout 300
+    ErrorLog ${APACHE_LOG_DIR}/@@NAME@@.error.log
+    <Directory "@@ROOT@@/public">
+        AllowOverride All
+        Require all granted
+        <FilesMatch "\.php$">
+            SetHandler "proxy:unix:@@FPM_SOCK@@|fcgi://localhost"
+        </FilesMatch>
+    </Directory>
+@@ASSETS@@
+</VirtualHost>
+EOF
+)
+  fill "$tpl" ASSETS "$(fill "$assets" ROOT "$root")" SERVERNAME "$sn" ROOT "$root" NAME "$name" FPM_SOCK "$FPM_SOCK" > "$(web_conf_path "$name")"
+  a2ensite "mcdevs-$name" >/dev/null
+  web_apply "$name"
+}
+
+apache_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
+  local name=$1 dom=$2 up=$3 extra=${4:-} ssl="" ws_up
+  [[ $up == https://* ]] && ssl=$'SSLProxyEngine On\n    SSLProxyVerify none\n    SSLProxyCheckPeerCN off\n    SSLProxyCheckPeerName off'
+  ws_up=${up/#https:/wss:}; ws_up=${ws_up/#http:/ws:}
+  local tpl; tpl=$(cat <<'EOF'
+# Managed by Minecraft Devs panel installer
+<VirtualHost *:80>
+    ServerName @@SERVERNAME@@
+    ProxyPreserveHost On
+    ProxyRequests Off
+    ProxyTimeout 3600
+    LimitRequestBody 0
+    @@SSLPROXY@@
+    RequestHeader set X-Forwarded-Proto expr=%{REQUEST_SCHEME}
+    RewriteEngine On
+    RewriteCond %{HTTP:Upgrade} =websocket [NC]
+    RewriteRule ^/?(.*) @@WSUP@@/$1 [P,L]
+    ProxyPass / @@UPSTREAM@@/
+    ProxyPassReverse / @@UPSTREAM@@/
+</VirtualHost>
+EOF
+)
+  fill "$tpl" SERVERNAME "$dom" SSLPROXY "$ssl" WSUP "$ws_up" UPSTREAM "$up" > "$(web_conf_path "$name")"
+  a2ensite "mcdevs-$name" >/dev/null
+  web_apply "$name"
+}
+
+caddy_addr() { # DOMAIN -> the Caddy site address. A bare domain makes Caddy get a certificate by itself, so only use it when SSL was asked for and DNS already points here.
+  if [[ -z $1 ]]; then echo ":80"
+  elif [[ $OPT_SSL == 1 ]] && dns_ok "$1"; then echo "$1"
+  else echo "http://$1"; fi
+}
+
+caddy_vhost_php() { # NAME ROOT DOMAIN
+  local name=$1 root=$2 dom=$3 assets="" match=""; take_listen "$dom"
+  if [[ $name == pterodactyl ]]; then
+    assets=$'    @assets-dotfiles path_regexp ^/assets/(.*/)?\\.\n    respond @assets-dotfiles 403\n    @php not path /assets/*'; match="@php "
+  fi
+  local tpl; tpl=$(cat <<'EOF'
+# Managed by Minecraft Devs panel installer
+@@ADDR@@ {
+    root * @@ROOT@@/public
+    file_server
+@@ASSETS@@
+    php_fastcgi @@MATCH@@unix/@@FPM_SOCK@@ {
+        root @@ROOT@@/public
+        index index.php
+        env HTTP_PROXY ""
+        read_timeout 300s
+        dial_timeout 300s
+        write_timeout 300s
+    }
+    header X-Content-Type-Options "nosniff"
+    request_body {
+        max_size 100m
+    }
+    respond /.ht* 403
+}
+EOF
+)
+  fill "$tpl" ADDR "$(caddy_addr "$dom")" ROOT "$root" ASSETS "$assets" MATCH "$match" FPM_SOCK "$FPM_SOCK" > "$(web_conf_path "$name")"
+  web_apply "$name"
+}
+
+caddy_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
+  local name=$1 dom=$2 up=$3 extra=${4:-} tr=""
+  [[ $up == https://* ]] && tr=$'        transport http {\n            tls_insecure_skip_verify\n        }'
+  local tpl; tpl=$(cat <<'EOF'
+# Managed by Minecraft Devs panel installer
+@@ADDR@@ {
+    request_body {
+        max_size 1GB
+    }
+    reverse_proxy @@UPSTREAM@@ {
+@@TRANSPORT@@
+    }
+}
+EOF
+)
+  fill "$tpl" ADDR "$(caddy_addr "$dom")" UPSTREAM "$up" TRANSPORT "$tr" > "$(web_conf_path "$name")"
+  web_apply "$name"
+}
+
+web_vhost_php() { # NAME ROOT DOMAIN
+  install_webserver
+  case $(ws) in apache) apache_vhost_php "$@" ;; caddy) caddy_vhost_php "$@" ;; *) nginx_vhost_php "$@" ;; esac
+}
+web_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
+  install_webserver
+  case $(ws) in apache) apache_vhost_proxy "$@" ;; caddy) caddy_vhost_proxy "$@" ;; *) nginx_vhost_proxy "$@" ;; esac
+}
+
 dns_ok() { # dns_ok DOMAIN
   local ip; ip=$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}')
   [[ -n $ip && $ip == "$SERVER_IP" ]]
@@ -552,8 +793,8 @@ dns_ok() { # dns_ok DOMAIN
 CERTBOT_READY=0
 ensure_certbot() {
   (( CERTBOT_READY )) && return 0
-  pkg_install certbot python3-certbot-nginx
-  echo '17 3 * * * root certbot renew -q --deploy-hook "systemctl reload nginx"' > /etc/cron.d/mcdevs-certbot
+  pkg_install certbot "python3-certbot-$(ws)"
+  echo "17 3 * * * root certbot renew -q --deploy-hook \"systemctl reload $(web_svc)\"" > /etc/cron.d/mcdevs-certbot
   CERTBOT_READY=1
 }
 
@@ -564,11 +805,15 @@ setup_ssl() { # setup_ssl NAME DOMAIN -> sets URL[NAME]
   [[ $OPT_SSL == 1 ]] || return 0
   if ! dns_ok "$dom"; then
     warn "$dom does not point to this server (${SERVER_IP}) yet. Skipping SSL for it."
-    warn "Fix DNS, then run: certbot --nginx -d $dom -m $ADMIN_EMAIL --agree-tos --redirect"
+    if [[ $(ws) == caddy ]]; then warn "Fix DNS, then change 'http://$dom' to '$dom' in $(web_conf_path "$name") and run: systemctl reload caddy"
+    else warn "Fix DNS, then run: certbot --$(ws) -d $dom -m $ADMIN_EMAIL --agree-tos --redirect"; fi
     return 0
   fi
+  if [[ $(ws) == caddy ]]; then   # Caddy gets and renews the certificate on its own (ports 80 and 443 must be reachable)
+    URL[$name]="https://${dom}"; ok "Caddy will issue the SSL certificate for $dom by itself"; return 0
+  fi
   ensure_certbot
-  if certbot --nginx -d "$dom" -m "$ADMIN_EMAIL" --agree-tos --no-eff-email --redirect --non-interactive >/dev/null 2>&1; then
+  if certbot --"$(ws)" -d "$dom" -m "$ADMIN_EMAIL" --agree-tos --no-eff-email --redirect --non-interactive >/dev/null 2>&1; then
     URL[$name]="https://${dom}"; ok "SSL issued for $dom"
   else
     warn "Let's Encrypt failed for $dom. Panel stays on http. Retry later with certbot."
@@ -584,13 +829,13 @@ php_dir_perms() { # DIR
   fi
 }
 
-php_cron_and_queue() { # NAME DIR
-  local name=$1 dir=$2
-  echo "* * * * * ${WEBUSER} php ${dir}/artisan schedule:run >> /dev/null 2>&1" > "/etc/cron.d/mcdevs-${name}"
-  cat > "/etc/systemd/system/${name}-queue.service" <<EOF
-# ${name} queue worker (managed by ${BRAND} installer)
+# Queue worker unit. Pterodactyl's own docs call it pteroq.service, so that is its name (Pelican: pelican-queue).
+php_queue_unit() { # UNIT DIR
+  local unit=$1 dir=$2
+  cat > "/etc/systemd/system/${unit}.service" <<EOF
+# ${unit} queue worker (managed by ${BRAND} installer)
 [Unit]
-Description=${name} Queue Worker
+Description=${unit} Queue Worker
 After=${REDIS_SVC}.service
 
 [Service]
@@ -605,7 +850,19 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload; svc_on "${name}-queue"
+  systemctl daemon-reload; svc_on "$unit"
+}
+php_cron_and_queue() { # NAME DIR UNIT
+  local name=$1 dir=$2 unit=${3:-$1-queue}
+  echo "* * * * * ${WEBUSER} php ${dir}/artisan schedule:run >> /dev/null 2>&1" > "/etc/cron.d/mcdevs-${name}"
+  php_queue_unit "$unit" "$dir"
+}
+queue_unit() { # KIND -> unit name of the queue worker that is installed (pteroq, or pteroq-queue from older installer runs)
+  local k=$1 u
+  if [[ $k == pterodactyl ]]; then
+    for u in pteroq pteroq-queue; do [[ -f /etc/systemd/system/$u.service ]] && { echo "$u"; return 0; }; done
+    echo pteroq
+  else echo "${k}-queue"; fi
 }
 
 # ---------- panels ----------
@@ -615,16 +872,16 @@ install_pterodactyl() {
   install_php_stack
   dbpass=$(db_create panel pterodactyl)
   mkdir -p "$dir"; cd "$dir"
-  curl -fsSL https://github.com/pterodactyl/panel/releases/latest/download/panel.tar.gz | tar -xz
+  curl -fsSL "$(release_url pterodactyl/panel panel.tar.gz)" | tar -xz   # newest stable (2.x)
   chmod -R 755 storage/* bootstrap/cache/
   [[ -f .env ]] || cp .env.example .env
   chown -R "${WEBUSER}:${WEBUSER}" "$dir"; chmod 600 .env   # composer/artisan run as the web user, never as root
   composer_in "$dir" install --no-dev --optimize-autoloader --no-interaction -q
   artisan pterodactyl key:generate --force -q
-  nginx_vhost_php pterodactyl "$dir" "$dom"
+  web_vhost_php pterodactyl "$dir" "$dom"
   setup_ssl pterodactyl "$dom"
   artisan pterodactyl p:environment:setup --no-interaction --author="$ADMIN_EMAIL" --url="${URL[pterodactyl]}" --timezone="$TZ_NAME" \
-    --cache=redis --session=redis --queue=redis --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 --settings-ui=true >/dev/null
+    --cache=redis --session=redis --queue=redis --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 --settings-ui=true --telemetry=false >/dev/null   # v2 asks about anonymous telemetry; off by default, owner can enable it in the panel
   # written straight into .env (what p:environment:database does) so the DB password never appears in a process list
   set_env "$dir/.env" DB_HOST 127.0.0.1; set_env "$dir/.env" DB_PORT 3306; set_env "$dir/.env" DB_DATABASE panel
   set_env "$dir/.env" DB_USERNAME pterodactyl; set_env "$dir/.env" DB_PASSWORD "$dbpass"
@@ -632,7 +889,7 @@ install_pterodactyl() {
   adminpass=$MASTER_PASS
   create_user_php pterodactyl "$ADMIN_EMAIL" "$MASTER_USER" "$MASTER_FIRST" "$MASTER_LAST" "$adminpass" 1
   php_dir_perms "$dir"
-  php_cron_and_queue pteroq "$dir"
+  php_cron_and_queue pterodactyl "$dir" pteroq
   cred "== Pterodactyl Panel =="; cred "URL: ${URL[pterodactyl]}"; cred "Master admin: ${MASTER_USER} (${MASTER_FIRST} ${MASTER_LAST}, ${ADMIN_EMAIL})  password: $( ((MASTER_GENERATED)) && echo "$adminpass" || echo "the one you typed" )"; cred "DB: panel / pterodactyl / ${dbpass}"
   fw_add 80/tcp 443/tcp
   ok "Pterodactyl Panel ready: ${URL[pterodactyl]}"
@@ -644,13 +901,13 @@ install_pelican() {
   install_php_stack
   dbpass=$(db_create pelican pelican)
   mkdir -p "$dir"; cd "$dir"
-  curl -fsSL https://github.com/pelican-dev/panel/releases/latest/download/panel.tar.gz | tar -xz
+  curl -fsSL "$(release_url pelican-dev/panel panel.tar.gz)" | tar -xz
   chmod -R 755 storage/* bootstrap/cache/
   [[ -f .env ]] || cp .env.example .env
   chown -R "${WEBUSER}:${WEBUSER}" "$dir"; chmod 600 .env   # composer/artisan run as the web user, never as root
   composer_in "$dir" install --no-dev --optimize-autoloader --no-interaction -q
   artisan pelican key:generate --force -q
-  nginx_vhost_php pelican "$dir" "$dom"
+  web_vhost_php pelican "$dir" "$dom"
   setup_ssl pelican "$dom"
   php_dir_perms "$dir"
   php_cron_and_queue pelican "$dir"
@@ -664,7 +921,7 @@ install_wings_generic() { # NAME CONFDIR REPO
   info "Installing ${name}"
   install_docker
   mkdir -p "$confdir"
-  curl -fsSL -o /usr/local/bin/wings "https://github.com/${repo}/releases/latest/download/wings_linux_${ARCH}"
+  curl -fsSL -o /usr/local/bin/wings "$(release_url "$repo" "wings_linux_${ARCH}")"
   chmod u+x /usr/local/bin/wings
   cat > "/etc/systemd/system/wings.service" <<EOF
 # ${name} (managed by ${BRAND} installer)
@@ -726,7 +983,7 @@ EOF
   while [[ ! -f $f && $t -lt 90 ]]; do sleep 2; t=$((t+2)); done
   cred "== Crafty Controller =="
   if [[ -n $dom ]]; then
-    nginx_vhost_proxy crafty "$dom" "https://127.0.0.1:8443" "proxy_ssl_verify off;"; setup_ssl crafty "$dom"
+    web_vhost_proxy crafty "$dom" "https://127.0.0.1:8443" "proxy_ssl_verify off;"; setup_ssl crafty "$dom"
     fw_add 80/tcp 443/tcp
   else
     URL[crafty]="https://${SERVER_IP}:8443"; fw_add 8443/tcp
@@ -750,7 +1007,7 @@ install_pufferpanel() {
     || warn "Could not create the master user automatically. Run: pufferpanel user add (it asks for the details)"
   cred "== PufferPanel =="
   if [[ -n $dom ]]; then
-    nginx_vhost_proxy pufferpanel "$dom" "http://127.0.0.1:8080"; setup_ssl pufferpanel "$dom"; fw_add 80/tcp 443/tcp 5657/tcp
+    web_vhost_proxy pufferpanel "$dom" "http://127.0.0.1:8080"; setup_ssl pufferpanel "$dom"; fw_add 80/tcp 443/tcp 5657/tcp
   else
     URL[pufferpanel]="http://${SERVER_IP}:8080"; fw_add 8080/tcp 5657/tcp
   fi
@@ -779,13 +1036,23 @@ install_backup_job() {
   ok "Daily backup at 03:30 -> ${BACKUP_DIR} (7 days kept)"
 }
 
-do_backup() {
-  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+# Runs in a subshell so the restrictive umask never leaks into the rest of the installer.
+do_backup() { ( umask 077; _do_backup ); }
+_do_backup() {
+  mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" || { warn "Backup failed: cannot prepare $BACKUP_DIR."; return 1; }
   # Every step is checked by hand (not left to "set -e", which is switched off inside "( ... ) || true"), because
   # uninstall deletes data right after this. Any failure returns 1 and the caller must stop.
-  local ts tmp db f out; ts=$(date +%Y%m%d-%H%M%S); tmp=$(mktemp -d); out="$BACKUP_DIR/panel-$ts.tar.gz"
+  local ts tmp db f out; ts=$(date +%Y%m%d-%H%M%S); out="$BACKUP_DIR/panel-$ts.tar.gz"
+  # Temp dir lives inside the root-only backup dir, not /tmp.
+  tmp=$(mktemp -d "$BACKUP_DIR/.tmp.XXXXXX") && [[ -n $tmp && -d $tmp ]] || { warn "Backup failed: no temp dir."; return 1; }
   for db in panel pelican; do
-    if command -v mysql >/dev/null 2>&1 && mysql -u root -e "USE \`$db\`" >/dev/null 2>&1; then
+    if command -v mysql >/dev/null 2>&1; then
+      # Tell "database absent" apart from "could not check": a failed query aborts the backup.
+      local found
+      if ! found=$(mysql -u root -N -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$db'" 2>/dev/null); then
+        rm -rf "$tmp"; warn "Backup failed: could not query MySQL for database $db."; return 1
+      fi
+      [[ -n $found ]] || continue
       if ! command -v mysqldump >/dev/null 2>&1 || ! mysqldump -u root --single-transaction "$db" > "$tmp/$db.sql" || [[ ! -s $tmp/$db.sql ]]; then
         rm -rf "$tmp"; warn "Backup failed: could not dump database $db."; return 1
       fi
@@ -808,8 +1075,15 @@ update_php_panel() { # KIND(pterodactyl|pelican) DIR ASSET_REPO QUEUE_SERVICE
   local kind=$1 dir=$2 repo=$3 q=$4
   [[ -d $dir ]] || die "$dir not found. Is it installed?"
   do_backup || die "Backup failed, nothing was changed."
+  local major="" url
+  if [[ $kind == pterodactyl ]]; then
+    # 1.x -> 2.0 is NOT an in-place update (unpacking 2.0 over 1.x leaves the panel offline): stay on the installed major.
+    major=$(ptero_major "$dir"); [[ -n $major ]] || die "Cannot read the installed Pterodactyl version from $dir/config/app.php."
+    if [[ $major == 1 ]]; then warn "Pterodactyl 2.x is out, but 1.x -> 2.0 is a separate step: run  mcdevs-panel migrate-v2 . Updating within 1.x only now."; fi
+  fi
+  url=$(release_url "$repo" panel.tar.gz "$major")
   cd "$dir"; artisan "$kind" down || true
-  curl -fsSL "https://github.com/${repo}/releases/latest/download/panel.tar.gz" | tar -xz
+  curl -fsSL "$url" | tar -xz
   chmod -R 755 storage/* bootstrap/cache
   chown -R "${WEBUSER}:${WEBUSER}" "$dir"   # everything below runs as the web user, never as root
   composer_in "$dir" install --no-dev --optimize-autoloader --no-interaction -q
@@ -830,7 +1104,7 @@ update_wings() {
   [[ -x /usr/local/bin/wings ]] || die "Wings is not installed."
   local repo tmp; repo=$(wings_repo); tmp=$(mktemp)
   info "Downloading ${repo} for ${ARCH}"
-  curl -fsSL -o "$tmp" "https://github.com/${repo}/releases/latest/download/wings_linux_${ARCH}"
+  curl -fsSL -o "$tmp" "$(release_url "$repo" "wings_linux_${ARCH}")"
   systemctl stop wings 2>/dev/null || true
   install -m 755 "$tmp" /usr/local/bin/wings; rm -f "$tmp"
   systemctl start wings 2>/dev/null || warn "Wings did not start (no config.yml yet?). Check: systemctl status wings"
@@ -838,7 +1112,7 @@ update_wings() {
 
 update_one() { # NAME
   case $1 in
-    pterodactyl)   update_php_panel pterodactyl /var/www/pterodactyl pterodactyl/panel pteroq-queue ;;
+    pterodactyl)   update_php_panel pterodactyl /var/www/pterodactyl pterodactyl/panel "$(queue_unit pterodactyl)" ;;
     pelican)       update_php_panel pelican /var/www/pelican pelican-dev/panel pelican-queue ;;
     wings|pelican-wings) update_wings ;;
     crafty)        local h=/var/opt/minecraft/crafty; systemctl stop crafty; runuser -u crafty -- git -C "$h/crafty-4" pull -q; runuser -u crafty -- "$h/.venv/bin/pip" install -q -r "$h/crafty-4/requirements.txt"; systemctl start crafty ;;
@@ -857,6 +1131,112 @@ do_update() {
   else
     update_one "$SUBARG"
   fi
+}
+
+# ---------- Pterodactyl 1.x -> 2.0 migration ----------
+# Follows docs.pterodactyl.io/v2/upgrading/upgrading-from-v1. 2.0 goes into a NEW directory next to 1.x, the database is
+# migrated, then the two directories are swapped. 1.x stays on disk as /var/www/pterodactyl-1.x so you can roll back.
+# Up to the database migration every failure puts 1.x back online. After it, the panel stays in maintenance mode and the
+# rollback commands are printed (an automatic DB restore would be too destructive to run unasked).
+patch_web_assets() { # adds the 2.0 /assets/ rules to the panel's web server config if they are missing
+  local conf bak root=/var/www/pterodactyl; conf=$(web_conf_path pterodactyl)
+  if [[ ! -f $conf ]]; then warn "No $conf (panel not set up by this installer): add the /assets/ rules by hand: https://docs.pterodactyl.io/v2/panel/webserver-configuration"; return 0; fi
+  case $(ws) in
+    nginx)  grep -q 'location \^~ /assets/' "$conf" && return 0 ;;
+    apache) grep -q 'public/assets' "$conf" && return 0 ;;
+    caddy)  grep -q 'assets-dotfiles' "$conf" && return 0 ;;
+  esac
+  bak="$BACKUP_DIR/$(basename "$conf").$(date +%Y%m%d-%H%M%S)"; cp "$conf" "$bak" || { warn "Could not back up $conf, not touching it."; return 1; }
+  case $(ws) in
+    nginx)   # before every server block that runs PHP
+      awk '/^[[:space:]]*location ~ \\\.php\$ \{/ { print "    location ^~ /assets/ {"; print "        location ~ /\\. { deny all; }"; print "        try_files $uri =404;"; print "    }"; print "" } { print }' "$bak" > "$conf" ;;
+    apache)  # before every </VirtualHost> (certbot's HTTPS copy lives in a separate -le-ssl.conf: patched below)
+      awk -v r="$root" '/<\/VirtualHost>/ { print "    <Directory \"" r "/public/assets\">"; print "        AllowOverride None"; print "        <FilesMatch \"\\.php$\">"; print "            SetHandler None"; print "        </FilesMatch>"; print "        <FilesMatch \"^\\.\">"; print "            Require all denied"; print "        </FilesMatch>"; print "    </Directory>" } { print }' "$bak" > "$conf" ;;
+    caddy)
+      awk '/^[[:space:]]*file_server[[:space:]]*$/ { print; print "    @assets-dotfiles path_regexp ^/assets/(.*/)?\\."; print "    respond @assets-dotfiles 403"; print "    @php not path /assets/*"; next } /^[[:space:]]*php_fastcgi / && !/@php/ { sub(/php_fastcgi /, "php_fastcgi @php ") } { print }' "$bak" > "$conf" ;;
+  esac
+  if [[ $(ws) == apache ]]; then   # the HTTPS twin certbot created
+    local ssl="${conf%.conf}-le-ssl.conf"
+    if [[ -f $ssl ]] && ! grep -q 'public/assets' "$ssl"; then
+      cp "$ssl" "$bak.ssl"
+      awk -v r="$root" '/<\/VirtualHost>/ { print "    <Directory \"" r "/public/assets\">"; print "        AllowOverride None"; print "        <FilesMatch \"\\.php$\">"; print "            SetHandler None"; print "        </FilesMatch>"; print "        <FilesMatch \"^\\.\">"; print "            Require all denied"; print "        </FilesMatch>"; print "    </Directory>" } { print }' "$bak.ssl" > "$ssl"
+    fi
+  fi
+  if web_test; then web_reload; ok "Added the /assets/ rules to $conf"
+  else
+    cp "$bak" "$conf"; [[ -f $bak.ssl ]] && cp "$bak.ssl" "${conf%.conf}-le-ssl.conf"
+    warn "$(web_svc) rejected the /assets/ rules, original config restored. Add them by hand: https://docs.pterodactyl.io/v2/panel/webserver-configuration"; return 1
+  fi
+}
+
+do_migrate_v2() {
+  local old=/var/www/pterodactyl new=/var/www/pterodactyl-2.0 keep=/var/www/pterodactyl-1.x
+  local q ts tag db sql a
+  [[ -f $old/artisan ]] || die "Pterodactyl is not installed in $old."
+  [[ $(ptero_major "$old") == 1 ]] || die "The installed Pterodactyl is not 1.x, nothing to migrate."
+  [[ ! -e $new && ! -e $keep ]] || die "$new or $keep is left over from an earlier run. Check it, then remove or rename it and try again."
+  tag=$(latest_tag pterodactyl/panel 2); [[ -n $tag ]] || die "Could not find a stable 2.x release on GitHub (offline or rate limited?)."
+  command -v php >/dev/null 2>&1 || die "php not found."
+  php -r 'exit(version_compare(PHP_VERSION,"8.3.0",">=")?0:1);' \
+    || die "Pterodactyl 2.x needs PHP 8.3+ (this server has $(php -r 'echo PHP_VERSION;')). Upgrade PHP first: https://docs.pterodactyl.io/v2/guides/configuration/php-upgrade"
+  if ! php -m | grep -qix intl; then   # the 1.x guide never installed it, 2.x needs it
+    info "Installing the PHP intl extension"
+    if [[ $FAMILY == debian ]]; then pkg_install "php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-intl" >/dev/null || true; else pkg_install php-intl >/dev/null || true; fi
+    php -m | grep -qix intl || die "Could not install the PHP intl extension. Install it, then run this again."
+  fi
+  db=$(sed -n 's/^DB_DATABASE=//p' "$old/.env" | head -1 | tr -d "\"'"); db=${db:-panel}   # only the database NAME is read
+  [[ $db =~ ^[A-Za-z0-9_]+$ ]] || die "Unexpected DB_DATABASE value in the panel's environment file."
+  command -v mysqldump >/dev/null 2>&1 || die "mysqldump not found, cannot back up the database."
+  warn "This replaces Pterodactyl 1.x with ${tag}. The panel is offline for a few minutes; game servers keep running."
+  warn "1.x is kept in ${keep}. Wings does not need changes (1.13.2+ works with 2.0). Eggs: nests become tags, review them afterwards."
+  if (( ! YES )); then ask a "Type migrate to continue" ""; [[ $a == migrate ]] || die "Cancelled."; fi
+  do_backup || die "Backup failed, nothing was changed."
+  q=$(queue_unit pterodactyl)
+  ts=$(date +%Y%m%d-%H%M%S); sql="$BACKUP_DIR/ptero-1x-$ts.sql"
+
+  early() { # failure before the database is touched: remove the half-built 2.0 and bring 1.x back online
+    rm -rf "$new"; artisan pterodactyl up || true; systemctl start "$q" || true
+    die "$1 Nothing was changed, Pterodactyl 1.x is back online."
+  }
+  na() { ( cd "$new" && as_web php artisan "$@" ); }   # artisan inside the new 2.0 directory
+
+  info "Maintenance mode on, queue worker stopped"
+  artisan pterodactyl down || true; systemctl stop "$q" 2>/dev/null || true
+  ( umask 077; mysqldump -u root --single-transaction --routines --triggers "$db" > "$sql" ) && [[ -s $sql ]] || { rm -f "$sql"; early "Database dump failed."; }
+  ok "Database dump: $sql   (also keep a copy of $old/.env off the server: it holds your APP_KEY)"
+
+  info "Downloading Pterodactyl ${tag}"
+  mkdir "$new" || early "Could not create $new."
+  curl -fsSL "https://github.com/pterodactyl/panel/releases/download/${tag}/panel.tar.gz" | tar -xz -C "$new" || early "Download failed."
+  [[ $(ptero_major "$new") == 2 ]] || early "The downloaded archive is not a 2.x release."
+  cp "$old/.env" "$new/.env" || early "Could not copy the environment file."   # same APP_KEY: never run key:generate on an existing panel
+  chmod 600 "$new/.env"; chmod -R 755 "$new"/storage/* "$new"/bootstrap/cache
+  chown -R "${WEBUSER}:${WEBUSER}" "$new"
+  info "Installing PHP dependencies"
+  composer_in "$new" install --no-dev --optimize-autoloader --no-interaction -q || early "composer install failed."
+  composer_in "$new" check-platform-reqs --no-dev >/dev/null 2>&1 || early "A PHP extension needed by 2.0 is missing (run: composer check-platform-reqs --no-dev in $new)."
+
+  info "Migrating the database"
+  na down || true
+  if ! na migrate --force; then
+    # A missing 1.x migration stops before anything changes; a failure halfway does not. Do not guess: stay offline and say how to go back.
+    warn "Database migration failed. If it says a 1.x migration is missing, nothing changed: run 'mcdevs-panel update pterodactyl' (latest 1.x), then try again."
+    die "Panel left in maintenance mode. To go back to 1.x: rm -rf $new; mysql -e 'DROP DATABASE $db; CREATE DATABASE $db;'; mysql $db < $sql; then in $old run: php artisan up; systemctl start $q"
+  fi
+  na db:seed --force >/dev/null 2>&1 || warn "Could not update the default eggs (optional). Run later: php artisan db:seed --force"
+
+  info "Switching to 2.0"
+  mv "$old" "$keep" || die "Could not move $old. Panel left in maintenance mode, database already migrated: see the rollback steps in the docs."
+  mv "$new" "$old" || { mv "$keep" "$old"; die "Could not move the new panel into place, 1.x restored to $old. Database is already migrated: restore $sql before bringing it online."; }
+  patch_web_assets || true
+  # A panel set up by hand may have no queue worker (or one the installer does not know): make sure pteroq.service exists.
+  if ! systemctl cat "$q" >/dev/null 2>&1; then q=pteroq; php_queue_unit "$q" "$old"; ok "Created $q.service (queue worker)"; fi
+  artisan pterodactyl optimize:clear || true
+  systemctl restart "$FPM_SVC" 2>/dev/null || warn "Could not restart $FPM_SVC. Restart your PHP-FPM service."
+  systemctl start "$q" || warn "Could not start $q."
+  artisan pterodactyl up
+  ok "Pterodactyl is now ${tag}."
+  info "1.x files kept in $keep, DB dump $sql. Roll back with the steps at https://docs.pterodactyl.io/v2/upgrading/upgrading-from-v1#rolling-back"
 }
 
 # ---------- detect what is installed ----------
@@ -889,7 +1269,7 @@ show_status() {
   local p st
   for p in "${INSTALLED[@]}"; do
     case $p in
-      pterodactyl)   st="queue:$(svc_state pteroq-queue)" ;;
+      pterodactyl)   st="queue:$(svc_state "$(queue_unit pterodactyl)")" ;;
       pelican)       st="queue:$(svc_state pelican-queue)" ;;
       wings|pelican-wings) st="wings:$(svc_state wings)" ;;
       crafty)        st="crafty:$(svc_state crafty)" ;;
@@ -898,7 +1278,7 @@ show_status() {
     esac
     printf '  %-14s %s\n' "$p" "$st"   # %s (not %b) so colour codes inside $st pass through untouched
   done
-  echo "  shared:        nginx:$(svc_state nginx) db:$(svc_state "$MARIA_SVC") redis:$(svc_state "$REDIS_SVC") docker:$(svc_state docker)"
+  echo "  shared:        $(web_svc):$(svc_state "$(web_svc)") db:$(svc_state "$MARIA_SVC") redis:$(svc_state "$REDIS_SVC") docker:$(svc_state docker)"
 }
 
 # ---------- user management (commands from docs.pterodactyl.io / pelican.dev artisan pages) ----------
@@ -1038,11 +1418,14 @@ rm_unit() { # rm_unit SERVICE  -> stop, disable and delete its systemd unit
   systemctl disable --now "$1" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$1.service"; systemctl daemon-reload
 }
-rm_vhost() { # rm_vhost NAME -> removes the Nginx site, only reloads Nginx if its config is still valid
-  local f; f=$(nginx_conf_path "$1")
+rm_vhost() { # rm_vhost NAME -> removes the web server site, only reloads if the remaining config is still valid
+  local f; f=$(web_conf_path "$1")
   [[ -f $f ]] || return 0
-  rm -f "$f"
-  if nginx -t >/dev/null 2>&1; then systemctl reload nginx >/dev/null 2>&1 || true; else warn "Nginx config test failed after removing $1: check it with: nginx -t"; fi
+  if [[ $(ws) == apache ]]; then   # also drops the HTTPS twin that certbot adds (mcdevs-NAME-le-ssl)
+    a2dissite "mcdevs-$1" "mcdevs-$1-le-ssl" >/dev/null 2>&1 || true
+    rm -f "$f" "/etc/apache2/sites-available/mcdevs-$1-le-ssl.conf"
+  else rm -f "$f"; fi
+  if web_test; then systemctl reload "$(web_svc)" >/dev/null 2>&1 || true; else warn "$(web_svc) config test failed after removing $1: check it manually."; fi
 }
 drop_db() { # drop_db DB USER
   command -v mysql >/dev/null 2>&1 || return 0
@@ -1067,7 +1450,7 @@ do_uninstall() { # mcdevs-panel uninstall <panel>
   esac
   warn "This removes ${p} from this server."
   case $p in
-    pterodactyl|pelican) echo "  Deletes: the panel files, its database, its Nginx site, cron job and queue service. A backup is taken first." ;;
+    pterodactyl|pelican) echo "  Deletes: the panel files, its database, its web server site, cron job and queue service. A backup is taken first." ;;
     wings|pelican-wings) echo "  Deletes: the Wings program, its service and its config. Running game-server containers are NOT touched." ;;
     crafty)              echo "  Deletes: the Crafty service. Its folder (servers, backups) is moved aside, not deleted." ;;
     pufferpanel)         echo "  Deletes: the PufferPanel package and service. Its data and config are kept." ;;
@@ -1084,8 +1467,8 @@ do_uninstall() { # mcdevs-panel uninstall <panel>
   do_backup || die "Backup failed, nothing was changed."
   case $p in
     pterodactyl|pelican)
-      local q; [[ $p == pterodactyl ]] && q=pteroq || q=pelican
-      rm_unit "${q}-queue"; rm -f "/etc/cron.d/mcdevs-${p}"; rm_vhost "$p"
+      rm_unit "$(queue_unit "$p")"; [[ $p == pterodactyl ]] && rm_unit pteroq-queue   # older installer runs used pteroq-queue
+      rm -f "/etc/cron.d/mcdevs-${p}" /etc/cron.d/mcdevs-pteroq; rm_vhost "$p"
       if [[ $p == pterodactyl ]]; then drop_db panel pterodactyl; else drop_db pelican pelican; fi
       [[ -d /var/www/$p && -f /var/www/$p/artisan ]] && rm -rf "/var/www/${p:?}" ;;
     wings|pelican-wings)
@@ -1104,7 +1487,7 @@ do_uninstall() { # mcdevs-panel uninstall <panel>
     [[ $p == pufferpanel ]] || true
     ok "Data deleted."
   fi
-  ok "${p} removed. Left in place: Nginx, PHP, MariaDB, Redis, Docker, Java, SSL certificates, firewall rules and /root/mcdevs-panel-credentials.txt."
+  ok "${p} removed. Left in place: the web server, PHP, MariaDB, Redis, Docker, Java, SSL certificates, firewall rules and /root/mcdevs-panel-credentials.txt."
   [[ $p == wings || $p == pelican-wings ]] && echo "  Game servers started by Wings may still be running as Docker containers: docker ps"
   return 0
 }
@@ -1145,6 +1528,7 @@ ${CW}What do you want to do?${C0}
   8) Back up now
   9) Install another panel
   p) Pelican plugins
+  m) Migrate Pterodactyl 1.x to 2.x
   u) Uninstall a panel
   0) Quit
 EOF
@@ -1161,6 +1545,7 @@ EOF
       8) ( do_backup ) || true ;;
       9) return 1 ;;
       p|P) ask SUBARG "Action (list install update disable uninstall)" "list"; ( do_plugin ) || true ;;
+      m|M) ( do_migrate_v2 ) || true ;;
       u|U) ( do_uninstall ) || true ;;
       *) return 0 ;;
     esac
@@ -1207,9 +1592,11 @@ summary() {
 main() {
   parse_args "$@"
   detect_os
+  detect_webserver
   case $SUBCMD in
     backup) do_backup; exit 0 ;;
     update) do_update; exit 0 ;;
+    migrate-v2) do_migrate_v2; exit 0 ;;
     status) show_status; exit 0 ;;
     user)   do_user; exit 0 ;;
     plugin) do_plugin; exit 0 ;;
