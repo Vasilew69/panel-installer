@@ -860,7 +860,10 @@ detect_installed() {
   INSTALLED=(); local e n
   for e in "${LABELS[@]}"; do n=${e%%|*}; if is_inst "$n"; then INSTALLED+=("$n"); fi; done
 }
-svc_state() { systemctl is-active "$1" 2>/dev/null || true; }
+svc_state() { # coloured: green = active, red = anything else (inactive, failed, not installed)
+  local s; s=$(systemctl is-active "$1" 2>/dev/null || true); s=${s:-unknown}
+  if [[ $s == active ]]; then printf '%s%s%s' "$CG" "$s" "$C0"; else printf '%s%s%s' "$CR" "$s" "$C0"; fi
+}
 
 show_status() {
   detect_installed
@@ -876,7 +879,7 @@ show_status() {
       pufferpanel)   st="pufferpanel:$(svc_state pufferpanel)" ;;
       amp)           st="ampinstmgr present" ;;
     esac
-    printf '  %-14s %s\n' "$p" "$st"
+    printf '  %-14s %s\n' "$p" "$st"   # %s (not %b) so colour codes inside $st pass through untouched
   done
   echo "  shared:        nginx:$(svc_state nginx) db:$(svc_state "$MARIA_SVC") redis:$(svc_state "$REDIS_SVC") docker:$(svc_state docker)"
 }
