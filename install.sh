@@ -781,24 +781,33 @@ install_backup_job() {
 
 do_backup() {
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  local ts tmp db; ts=$(date +%Y%m%d-%H%M%S); tmp=$(mktemp -d)
+  # Every step is checked by hand (not left to "set -e", which is switched off inside "( ... ) || true"), because
+  # uninstall deletes data right after this. Any failure returns 1 and the caller must stop.
+  local ts tmp db f out; ts=$(date +%Y%m%d-%H%M%S); tmp=$(mktemp -d); out="$BACKUP_DIR/panel-$ts.tar.gz"
   for db in panel pelican; do
-    if command -v mysqldump >/dev/null 2>&1 && mysql -u root -e "USE \`$db\`" >/dev/null 2>&1; then
-      mysqldump -u root --single-transaction "$db" > "$tmp/$db.sql"
+    if command -v mysql >/dev/null 2>&1 && mysql -u root -e "USE \`$db\`" >/dev/null 2>&1; then
+      if ! command -v mysqldump >/dev/null 2>&1 || ! mysqldump -u root --single-transaction "$db" > "$tmp/$db.sql" || [[ ! -s $tmp/$db.sql ]]; then
+        rm -rf "$tmp"; warn "Backup failed: could not dump database $db."; return 1
+      fi
     fi
   done
-  local f; for f in /var/www/pterodactyl/.env /var/www/pelican/.env /etc/pterodactyl/config.yml /etc/pelican/config.yml /etc/pufferpanel/config.json; do
-    [[ -f $f ]] && { mkdir -p "$tmp/files$(dirname "$f")"; cp "$f" "$tmp/files$f"; }
+  for f in /var/www/pterodactyl/.env /var/www/pelican/.env /etc/pterodactyl/config.yml /etc/pelican/config.yml /etc/pufferpanel/config.json; do
+    if [[ -f $f ]]; then
+      mkdir -p "$tmp/files$(dirname "$f")" && cp "$f" "$tmp/files$f" || { rm -rf "$tmp"; warn "Backup failed: could not copy $f."; return 1; }
+    fi
   done
-  tar -czf "$BACKUP_DIR/panel-$ts.tar.gz" -C "$tmp" . ; rm -rf "$tmp"; chmod 600 "$BACKUP_DIR/panel-$ts.tar.gz"
+  if ! tar -czf "$out" -C "$tmp" . || ! tar -tzf "$out" >/dev/null 2>&1; then
+    rm -rf "$tmp" "$out"; warn "Backup failed: the archive could not be written or read back."; return 1
+  fi
+  rm -rf "$tmp"; chmod 600 "$out"
   find "$BACKUP_DIR" -name 'panel-*.tar.gz' -mtime +7 -delete
-  ok "Backup written: $BACKUP_DIR/panel-$ts.tar.gz"
+  ok "Backup written: $out"
 }
 
 update_php_panel() { # KIND(pterodactyl|pelican) DIR ASSET_REPO QUEUE_SERVICE
   local kind=$1 dir=$2 repo=$3 q=$4
   [[ -d $dir ]] || die "$dir not found. Is it installed?"
-  do_backup
+  do_backup || die "Backup failed, nothing was changed."
   cd "$dir"; artisan "$kind" down || true
   curl -fsSL "https://github.com/${repo}/releases/latest/download/panel.tar.gz" | tar -xz
   chmod -R 755 storage/* bootstrap/cache
@@ -897,11 +906,13 @@ php_dir() { case $1 in pterodactyl) echo /var/www/pterodactyl ;; pelican) echo /
 # setsid detaches the web-user process from root's terminal, so it cannot push keystrokes into root's shell (TIOCSTI)
 as_web() { runuser -u "$WEBUSER" -- setsid --wait "$@"; }
 set_env() { # set_env FILE KEY VALUE  -> sets KEY=VALUE in a .env file; the value travels in the environment, never in argv
-  local f=$1 k=$2 tmp; tmp=$(mktemp "${f}.XXXXXX")
-  MC_K=$k MC_V=$3 awk 'BEGIN{k=ENVIRON["MC_K"]; v=ENVIRON["MC_V"]; done=0}
-    index($0, k "=")==1 {print k "=" v; done=1; next} {print}
-    END{if(!done) print k "=" v}' "$f" > "$tmp"
-  chown --reference="$f" "$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$f"
+  # The whole edit runs as the web user (who owns .env), never as root, so a symlink planted in the panel folder cannot
+  # make root overwrite another file.
+  MC_K=$2 MC_V=$3 as_web sh -c '
+    f=$1; t=$(mktemp "$f.XXXXXX") || exit 1
+    awk '\''BEGIN{k=ENVIRON["MC_K"]; v=ENVIRON["MC_V"]; d=0}
+      index($0, k "=")==1 {print k "=" v; d=1; next} {print}
+      END{if(!d) print k "=" v}'\'' "$f" > "$t" && chmod 600 "$t" && mv -f "$t" "$f"' _ "$1"
 }
 artisan() { local d; d=$(php_dir "$1"); shift; ( cd "$d" && as_web php artisan "$@" ); }
 
@@ -1070,12 +1081,12 @@ do_uninstall() { # mcdevs-panel uninstall <panel>
       [[ $a == "DELETE DATA" ]] && purge=1
     fi
   fi
-  do_backup
+  do_backup || die "Backup failed, nothing was changed."
   case $p in
     pterodactyl|pelican)
       local q; [[ $p == pterodactyl ]] && q=pteroq || q=pelican
       rm_unit "${q}-queue"; rm -f "/etc/cron.d/mcdevs-${p}"; rm_vhost "$p"
-      [[ $p == pterodactyl ]] && drop_db panel pterodactyl || drop_db pelican pelican
+      if [[ $p == pterodactyl ]]; then drop_db panel pterodactyl; else drop_db pelican pelican; fi
       [[ -d /var/www/$p && -f /var/www/$p/artisan ]] && rm -rf "/var/www/${p:?}" ;;
     wings|pelican-wings)
       rm_unit wings; rm -f /usr/local/bin/wings
@@ -1111,7 +1122,7 @@ do_plugin() { # mcdevs-panel plugin list|install|update|disable|uninstall [id]
   esac
   warn "Plugins are third-party code that runs inside the panel and can read its database and .env. Install only plugins you trust."
   ask a "Take a backup first and continue? (y/n)" "y"; [[ $a =~ ^[Yy] ]] || die "Cancelled."
-  do_backup
+  do_backup || die "Backup failed, nothing was changed."
   artisan pelican "p:plugin:${act}" ${id:+"$id"}
   pgrep -f 'queue:work' >/dev/null || warn "Install/update/uninstall run as background jobs: make sure the queue worker is running (mcdevs-panel status)."
 }
