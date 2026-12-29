@@ -14,6 +14,7 @@
 #    sudo mcdevs-panel status                  show which panels are installed and running
 #    sudo mcdevs-panel user add|delete|password|email|2fa|list [panel]
 #    sudo mcdevs-panel plugin list|install|update|disable|uninstall [id]   Pelican plugins
+#    sudo mcdevs-panel uninstall <panel>       remove one panel (asks you to type its name; backs up first)
 #    sudo mcdevs-panel update <panel|wings|all>   update a panel, a Wings daemon, or everything
 #    sudo mcdevs-panel backup                  run a backup now
 #    sudo mcdevs-panel self-update             fetch the newest version of this script
@@ -106,7 +107,7 @@ declare -A DOMAIN=() URL=()
 
 parse_args() {
   case ${1:-} in
-    update|backup|status|manage|user|plugin|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
+    update|backup|status|manage|user|plugin|uninstall|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
   esac
   while (( $# )); do
     local k=$1 v=""; shift
@@ -624,7 +625,9 @@ install_pterodactyl() {
   setup_ssl pterodactyl "$dom"
   artisan pterodactyl p:environment:setup --no-interaction --author="$ADMIN_EMAIL" --url="${URL[pterodactyl]}" --timezone="$TZ_NAME" \
     --cache=redis --session=redis --queue=redis --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 --settings-ui=true >/dev/null
-  artisan pterodactyl p:environment:database --no-interaction --host=127.0.0.1 --port=3306 --database=panel --username=pterodactyl --password="$dbpass" >/dev/null
+  # written straight into .env (what p:environment:database does) so the DB password never appears in a process list
+  set_env "$dir/.env" DB_HOST 127.0.0.1; set_env "$dir/.env" DB_PORT 3306; set_env "$dir/.env" DB_DATABASE panel
+  set_env "$dir/.env" DB_USERNAME pterodactyl; set_env "$dir/.env" DB_PASSWORD "$dbpass"
   artisan pterodactyl migrate --seed --force >/dev/null
   adminpass=$MASTER_PASS
   create_user_php pterodactyl "$ADMIN_EMAIL" "$MASTER_USER" "$MASTER_FIRST" "$MASTER_LAST" "$adminpass" 1
@@ -891,7 +894,15 @@ show_status() {
 
 # ---------- user management (commands from docs.pterodactyl.io / pelican.dev artisan pages) ----------
 php_dir() { case $1 in pterodactyl) echo /var/www/pterodactyl ;; pelican) echo /var/www/pelican ;; *) return 1 ;; esac; }
-as_web() { runuser -u "$WEBUSER" -- "$@"; }
+# setsid detaches the web-user process from root's terminal, so it cannot push keystrokes into root's shell (TIOCSTI)
+as_web() { runuser -u "$WEBUSER" -- setsid --wait "$@"; }
+set_env() { # set_env FILE KEY VALUE  -> sets KEY=VALUE in a .env file; the value travels in the environment, never in argv
+  local f=$1 k=$2 tmp; tmp=$(mktemp "${f}.XXXXXX")
+  MC_K=$k MC_V=$3 awk 'BEGIN{k=ENVIRON["MC_K"]; v=ENVIRON["MC_V"]; done=0}
+    index($0, k "=")==1 {print k "=" v; done=1; next} {print}
+    END{if(!done) print k "=" v}' "$f" > "$tmp"
+  chown --reference="$f" "$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$f"
+}
 artisan() { local d; d=$(php_dir "$1"); shift; ( cd "$d" && as_web php artisan "$@" ); }
 
 pick_target() { # pick_target PANEL...   -> sets TARGET (uses SUBARG2 if it names one of them)
@@ -930,13 +941,17 @@ composer_in() { # composer_in DIR ARGS...  runs Composer as the web user (never 
 }
 
 create_user_php() { # create_user_php KIND EMAIL USERNAME FIRST LAST PASSWORD ADMIN(0|1)
-  # p:user:make only takes the password as an argument, which "ps" would show. So the account is made with a throwaway
-  # password and the real one is set straight away over stdin.
-  local kind=$1 email=$2 user=$3 first=$4 last=$5 pass=$6 adm=$7 tmp; tmp=$(rand_pass)
-  local args=(p:user:make --no-interaction --email="$email" --username="$user" --password="$tmp" --admin="$adm")
+  # p:user:make only takes the password as an argument, which "ps" would show. So the account is made with --no-password
+  # (the panel gives it a random one nobody knows) and the real password is set straight away over stdin.
+  # If that second step fails, the half-made account is deleted again.
+  local kind=$1 email=$2 user=$3 first=$4 last=$5 pass=$6 adm=$7
+  local args=(p:user:make --no-interaction --email="$email" --username="$user" --no-password --admin="$adm")
   [[ $kind == pterodactyl ]] && args+=(--name-first="$first" --name-last="$last")
   artisan "$kind" "${args[@]}" >/dev/null || return 1
-  MC_IDENT=$email MC_VALUE=$pass php_db "$kind" password >/dev/null
+  if ! MC_IDENT=$email MC_VALUE=$pass php_db "$kind" password >/dev/null; then
+    artisan "$kind" p:user:delete --user="$email" --no-interaction >/dev/null 2>&1 || true
+    return 1
+  fi
 }
 
 user_add() {
@@ -1005,6 +1020,84 @@ do_user() {
   esac
 }
 
+# ---------- uninstall ----------
+# Removes ONE panel. Shared software (Nginx, PHP, MariaDB, Redis, Docker, Java, certificates, firewall rules) is left alone
+# because other panels or your own sites may use it. Game-server data is kept unless you type DELETE DATA.
+rm_unit() { # rm_unit SERVICE  -> stop, disable and delete its systemd unit
+  systemctl disable --now "$1" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$1.service"; systemctl daemon-reload
+}
+rm_vhost() { # rm_vhost NAME -> removes the Nginx site, only reloads Nginx if its config is still valid
+  local f; f=$(nginx_conf_path "$1")
+  [[ -f $f ]] || return 0
+  rm -f "$f"
+  if nginx -t >/dev/null 2>&1; then systemctl reload nginx >/dev/null 2>&1 || true; else warn "Nginx config test failed after removing $1: check it with: nginx -t"; fi
+}
+drop_db() { # drop_db DB USER
+  command -v mysql >/dev/null 2>&1 || return 0
+  mysql -u root >/dev/null 2>&1 <<SQL || warn "Could not drop database $1."
+DROP DATABASE IF EXISTS \`$1\`;
+DROP USER IF EXISTS '$2'@'127.0.0.1';
+FLUSH PRIVILEGES;
+SQL
+}
+do_uninstall() { # mcdevs-panel uninstall <panel>
+  pick_target pterodactyl wings pelican pelican-wings crafty pufferpanel amp
+  local p=$TARGET a purge=0 data=() d ts; ts=$(date +%Y%m%d-%H%M%S)
+  if [[ $p == amp ]]; then
+    warn "AMP has its own instance manager and licence, so it is not removed automatically."
+    echo "  Stop and delete instances with:  ampinstmgr   (see https://github.com/CubeCoders/AMP/wiki)"; return 0
+  fi
+  case $p in
+    wings)         data=(/var/lib/pterodactyl) ;;
+    pelican-wings) data=(/var/lib/pelican) ;;
+    pufferpanel)   data=(/var/lib/pufferpanel /etc/pufferpanel) ;;
+    crafty)        data=(/var/opt/minecraft/crafty) ;;
+  esac
+  warn "This removes ${p} from this server."
+  case $p in
+    pterodactyl|pelican) echo "  Deletes: the panel files, its database, its Nginx site, cron job and queue service. A backup is taken first." ;;
+    wings|pelican-wings) echo "  Deletes: the Wings program, its service and its config. Running game-server containers are NOT touched." ;;
+    crafty)              echo "  Deletes: the Crafty service. Its folder (servers, backups) is moved aside, not deleted." ;;
+    pufferpanel)         echo "  Deletes: the PufferPanel package and service. Its data and config are kept." ;;
+  esac
+  ask a "Type the panel name ($p) to confirm" ""
+  [[ $a == "$p" ]] || die "Cancelled (nothing was removed)."
+  if (( ${#data[@]} )); then
+    for d in "${data[@]}"; do [[ -e $d ]] && echo "  Game/panel data found: $d ($(du -sh "$d" 2>/dev/null | cut -f1))"; done
+    if (( ! YES )) && [[ -r /dev/tty ]]; then
+      ask a "To also DELETE that data type DELETE DATA, otherwise just press Enter to keep it" ""
+      [[ $a == "DELETE DATA" ]] && purge=1
+    fi
+  fi
+  do_backup
+  case $p in
+    pterodactyl|pelican)
+      local q; [[ $p == pterodactyl ]] && q=pteroq || q=pelican
+      rm_unit "${q}-queue"; rm -f "/etc/cron.d/mcdevs-${p}"; rm_vhost "$p"
+      [[ $p == pterodactyl ]] && drop_db panel pterodactyl || drop_db pelican pelican
+      [[ -d /var/www/$p && -f /var/www/$p/artisan ]] && rm -rf "/var/www/${p:?}" ;;
+    wings|pelican-wings)
+      rm_unit wings; rm -f /usr/local/bin/wings
+      [[ $p == wings ]] && rm -rf /etc/pterodactyl || rm -rf /etc/pelican ;;
+    crafty)
+      rm_unit crafty; rm_vhost crafty
+      if (( purge )); then rm -rf /var/opt/minecraft/crafty; else mv /var/opt/minecraft/crafty "/var/opt/minecraft/crafty.removed-$ts"; ok "Crafty folder kept at /var/opt/minecraft/crafty.removed-$ts"; fi ;;
+    pufferpanel)
+      systemctl disable --now pufferpanel >/dev/null 2>&1 || true
+      rm_vhost pufferpanel
+      if [[ $FAMILY == debian ]]; then DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq pufferpanel >/dev/null; else dnf remove -y -q pufferpanel >/dev/null; fi ;;
+  esac
+  if (( purge )); then
+    for d in "${data[@]}"; do [[ -e $d && $d != / ]] && rm -rf "$d"; done
+    [[ $p == pufferpanel ]] || true
+    ok "Data deleted."
+  fi
+  ok "${p} removed. Left in place: Nginx, PHP, MariaDB, Redis, Docker, Java, SSL certificates, firewall rules and /root/mcdevs-panel-credentials.txt."
+  [[ $p == wings || $p == pelican-wings ]] && echo "  Game servers started by Wings may still be running as Docker containers: docker ps"
+  return 0
+}
+
 # Pelican's own plugin system (pelican.dev/docs/panel/advanced/plugins). The docs call it "still in development".
 # Pterodactyl has no official plugins (its themes/addons come from the third-party Blueprint framework), so it is not offered here.
 do_plugin() { # mcdevs-panel plugin list|install|update|disable|uninstall [id]
@@ -1041,6 +1134,7 @@ ${CW}What do you want to do?${C0}
   8) Back up now
   9) Install another panel
   p) Pelican plugins
+  u) Uninstall a panel
   0) Quit
 EOF
     ask c "Choice" "0"
@@ -1056,6 +1150,7 @@ EOF
       8) ( do_backup ) || true ;;
       9) return 1 ;;
       p|P) ask SUBARG "Action (list install update disable uninstall)" "list"; ( do_plugin ) || true ;;
+      u|U) ( do_uninstall ) || true ;;
       *) return 0 ;;
     esac
     (( YES )) && return 0
@@ -1107,6 +1202,7 @@ main() {
     status) show_status; exit 0 ;;
     user)   do_user; exit 0 ;;
     plugin) do_plugin; exit 0 ;;
+    uninstall) do_uninstall; exit 0 ;;
     self-update) self_update; exit 0 ;;
     manage) banner; manage_menu || true; exit 0 ;;
   esac
