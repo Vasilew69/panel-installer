@@ -13,6 +13,7 @@
 #    sudo mcdevs-panel                         menu: status, users, updates, backups (after first install)
 #    sudo mcdevs-panel status                  show which panels are installed and running
 #    sudo mcdevs-panel user add|delete|password|email|2fa|list [panel]
+#    sudo mcdevs-panel plugin list|install|update|disable|uninstall [id]   Pelican plugins
 #    sudo mcdevs-panel update <panel|wings|all>   update a panel, a Wings daemon, or everything
 #    sudo mcdevs-panel backup                  run a backup now
 #    sudo mcdevs-panel self-update             fetch the newest version of this script
@@ -44,6 +45,8 @@ CRED="/root/mcdevs-panel-credentials.txt"
 BACKUP_DIR="/var/backups/mcdevs"
 PHP_VER="8.3"
 SELF_PATH="/usr/local/sbin/mcdevs-panel"
+# real path of this script, resolved once at start (before any cd). Empty/non-file when started as: bash <(curl ...)
+SELF_SRC=$(readlink -f -- "${BASH_SOURCE[0]:-}" 2>/dev/null || true)
 
 # ---------- colours / output (messages kept in one place) ----------
 if [[ -t 1 ]]; then C0=$'\e[0m'; CR=$'\e[31m'; CG=$'\e[32m'; CY=$'\e[33m'; CB=$'\e[36m'; CW=$'\e[1m'; else C0=""; CR=""; CG=""; CY=""; CB=""; CW=""; fi
@@ -103,7 +106,7 @@ declare -A DOMAIN=() URL=()
 
 parse_args() {
   case ${1:-} in
-    update|backup|status|manage|user|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
+    update|backup|status|manage|user|plugin|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
   esac
   while (( $# )); do
     local k=$1 v=""; shift
@@ -614,16 +617,17 @@ install_pterodactyl() {
   curl -fsSL https://github.com/pterodactyl/panel/releases/latest/download/panel.tar.gz | tar -xz
   chmod -R 755 storage/* bootstrap/cache/
   [[ -f .env ]] || cp .env.example .env
-  COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction -q
-  php artisan key:generate --force -q
+  chown -R "${WEBUSER}:${WEBUSER}" "$dir"; chmod 600 .env   # composer/artisan run as the web user, never as root
+  composer_in "$dir" install --no-dev --optimize-autoloader --no-interaction -q
+  artisan pterodactyl key:generate --force -q
   nginx_vhost_php pterodactyl "$dir" "$dom"
   setup_ssl pterodactyl "$dom"
-  php artisan p:environment:setup --no-interaction --author="$ADMIN_EMAIL" --url="${URL[pterodactyl]}" --timezone="$TZ_NAME" \
+  artisan pterodactyl p:environment:setup --no-interaction --author="$ADMIN_EMAIL" --url="${URL[pterodactyl]}" --timezone="$TZ_NAME" \
     --cache=redis --session=redis --queue=redis --redis-host=127.0.0.1 --redis-pass=null --redis-port=6379 --settings-ui=true >/dev/null
-  php artisan p:environment:database --no-interaction --host=127.0.0.1 --port=3306 --database=panel --username=pterodactyl --password="$dbpass" >/dev/null
-  php artisan migrate --seed --force >/dev/null
+  artisan pterodactyl p:environment:database --no-interaction --host=127.0.0.1 --port=3306 --database=panel --username=pterodactyl --password="$dbpass" >/dev/null
+  artisan pterodactyl migrate --seed --force >/dev/null
   adminpass=$MASTER_PASS
-  php artisan p:user:make --no-interaction --email="$ADMIN_EMAIL" --username="$MASTER_USER" --name-first="$MASTER_FIRST" --name-last="$MASTER_LAST" --password="$adminpass" --admin=1 >/dev/null
+  create_user_php pterodactyl "$ADMIN_EMAIL" "$MASTER_USER" "$MASTER_FIRST" "$MASTER_LAST" "$adminpass" 1
   php_dir_perms "$dir"
   php_cron_and_queue pteroq "$dir"
   cred "== Pterodactyl Panel =="; cred "URL: ${URL[pterodactyl]}"; cred "Master admin: ${MASTER_USER} (${MASTER_FIRST} ${MASTER_LAST}, ${ADMIN_EMAIL})  password: $( ((MASTER_GENERATED)) && echo "$adminpass" || echo "the one you typed" )"; cred "DB: panel / pterodactyl / ${dbpass}"
@@ -640,8 +644,9 @@ install_pelican() {
   curl -fsSL https://github.com/pelican-dev/panel/releases/latest/download/panel.tar.gz | tar -xz
   chmod -R 755 storage/* bootstrap/cache/
   [[ -f .env ]] || cp .env.example .env
-  COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction -q
-  php artisan key:generate --force -q
+  chown -R "${WEBUSER}:${WEBUSER}" "$dir"; chmod 600 .env   # composer/artisan run as the web user, never as root
+  composer_in "$dir" install --no-dev --optimize-autoloader --no-interaction -q
+  artisan pelican key:generate --force -q
   nginx_vhost_php pelican "$dir" "$dom"
   setup_ssl pelican "$dom"
   php_dir_perms "$dir"
@@ -791,18 +796,18 @@ update_php_panel() { # KIND(pterodactyl|pelican) DIR ASSET_REPO QUEUE_SERVICE
   local kind=$1 dir=$2 repo=$3 q=$4
   [[ -d $dir ]] || die "$dir not found. Is it installed?"
   do_backup
-  cd "$dir"; php artisan down || true
+  cd "$dir"; artisan "$kind" down || true
   curl -fsSL "https://github.com/${repo}/releases/latest/download/panel.tar.gz" | tar -xz
   chmod -R 755 storage/* bootstrap/cache
-  COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction -q
+  chown -R "${WEBUSER}:${WEBUSER}" "$dir"   # everything below runs as the web user, never as root
+  composer_in "$dir" install --no-dev --optimize-autoloader --no-interaction -q
   if [[ $kind == pelican ]]; then   # steps from pelican.dev/docs/panel/update
-    php artisan storage:link || true; php artisan optimize:clear; php artisan filament:optimize || true
+    artisan "$kind" storage:link || true; artisan "$kind" optimize:clear; artisan "$kind" filament:optimize || true
   else                              # steps from docs.pterodactyl.io/docs/panel/updating
-    php artisan view:clear; php artisan config:clear
+    artisan "$kind" view:clear; artisan "$kind" config:clear
   fi
-  php artisan migrate --seed --force
-  chown -R "${WEBUSER}:${WEBUSER}" "$dir"
-  php artisan queue:restart; systemctl restart "$q" || true; php artisan up
+  artisan "$kind" migrate --seed --force
+  artisan "$kind" queue:restart; systemctl restart "$q" || true; artisan "$kind" up
 }
 
 wings_repo() { # which Wings is installed: Pelican's unit file says "Pelican"
@@ -899,9 +904,9 @@ pick_target() { # pick_target PANEL...   -> sets TARGET (uses SUBARG2 if it name
 
 # direct DB access through the panel's own Laravel bootstrap. Values travel in the environment, never in the code.
 # Neither panel ships an artisan command to change a password or email (confirmed in their docs), so this is the only CLI route.
-php_db() { # php_db PANEL ACTION  (env: MC_IDENT MC_VALUE)
+php_db() { # php_db PANEL ACTION  (MC_IDENT = email/username; MC_VALUE = new value, sent over stdin so it never shows in "ps")
   local d; d=$(php_dir "$1")
-  as_web env MC_DIR="$d" MC_ACTION="$2" MC_IDENT="${MC_IDENT:-}" MC_VALUE="${MC_VALUE:-}" php -r '
+  printf '%s' "${MC_VALUE:-}" | as_web env -u MC_VALUE MC_DIR="$d" MC_ACTION="$2" MC_IDENT="${MC_IDENT:-}" php -r '
     chdir(getenv("MC_DIR"));
     require "vendor/autoload.php";
     $app = require "bootstrap/app.php";
@@ -911,11 +916,27 @@ php_db() { # php_db PANEL ACTION  (env: MC_IDENT MC_VALUE)
     if ($a === "list") { foreach ($db->orderBy("id")->get(["id","username","email"]) as $u) { echo $u->id . "  " . $u->username . "  " . $u->email . "\n"; } exit(0); }
     $q = Illuminate\Support\Facades\DB::table("users")->where("email", getenv("MC_IDENT"))->orWhere("username", getenv("MC_IDENT"));
     if ($q->count() !== 1) { fwrite(STDERR, "Exactly one user must match that email/username.\n"); exit(2); }
-    $v = getenv("MC_VALUE");
+    $v = file_get_contents("php://stdin");
     if ($a === "password") { $q->update(["password" => Illuminate\Support\Facades\Hash::make($v)]); }
     elseif ($a === "email") { $q->update(["email" => $v]); }
     else { exit(3); }
     echo "done\n";'
+}
+
+composer_in() { # composer_in DIR ARGS...  runs Composer as the web user (never root) with its own cache dir
+  local d=$1; shift
+  install -d -o "$WEBUSER" -g "$WEBUSER" /var/cache/mcdevs-composer
+  ( cd "$d" && as_web env COMPOSER_HOME=/var/cache/mcdevs-composer composer "$@" )
+}
+
+create_user_php() { # create_user_php KIND EMAIL USERNAME FIRST LAST PASSWORD ADMIN(0|1)
+  # p:user:make only takes the password as an argument, which "ps" would show. So the account is made with a throwaway
+  # password and the real one is set straight away over stdin.
+  local kind=$1 email=$2 user=$3 first=$4 last=$5 pass=$6 adm=$7 tmp; tmp=$(rand_pass)
+  local args=(p:user:make --no-interaction --email="$email" --username="$user" --password="$tmp" --admin="$adm")
+  [[ $kind == pterodactyl ]] && args+=(--name-first="$first" --name-last="$last")
+  artisan "$kind" "${args[@]}" >/dev/null || return 1
+  MC_IDENT=$email MC_VALUE=$pass php_db "$kind" password >/dev/null
 }
 
 user_add() {
@@ -932,9 +953,7 @@ user_add() {
   ask_secret pass "Password (min 8 characters)"
   if [[ -z $pass ]]; then pass=$(rand_pass); gen=1; fi
   (( ${#pass} >= 8 )) || die "The password must be at least 8 characters."
-  local args=(p:user:make --no-interaction --email="$email" --username="$user" --password="$pass" --admin="$adm")
-  [[ $TARGET == pterodactyl ]] && args+=(--name-first="$first" --name-last="$last")
-  if artisan "$TARGET" "${args[@]}" >/dev/null; then
+  if create_user_php "$TARGET" "$email" "$user" "$first" "$last" "$pass" "$adm"; then
     ok "User '$user' created on $TARGET (admin: $([[ $adm == 1 ]] && echo yes || echo no))"
     (( gen )) && echo "  Generated password: $pass   (shown once, copy it now)"
   else
@@ -986,6 +1005,24 @@ do_user() {
   esac
 }
 
+# Pelican's own plugin system (pelican.dev/docs/panel/advanced/plugins). The docs call it "still in development".
+# Pterodactyl has no official plugins (its themes/addons come from the third-party Blueprint framework), so it is not offered here.
+do_plugin() { # mcdevs-panel plugin list|install|update|disable|uninstall [id]
+  is_inst pelican || die "Plugins are only supported for Pelican, and it is not installed here."
+  local act=${SUBARG:-list} id=${SUBARG2:-} a
+  [[ -z $id || $id =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "Invalid plugin id: $id"
+  case $act in
+    list) artisan pelican p:plugin:list; return 0 ;;
+    install|update|disable|uninstall) ;;
+    *) die "Usage: mcdevs-panel plugin list|install|update|disable|uninstall [plugin-id]" ;;
+  esac
+  warn "Plugins are third-party code that runs inside the panel and can read its database and .env. Install only plugins you trust."
+  ask a "Take a backup first and continue? (y/n)" "y"; [[ $a =~ ^[Yy] ]] || die "Cancelled."
+  do_backup
+  artisan pelican "p:plugin:${act}" ${id:+"$id"}
+  pgrep -f 'queue:work' >/dev/null || warn "Install/update/uninstall run as background jobs: make sure the queue worker is running (mcdevs-panel status)."
+}
+
 # ---------- menu when something is already installed ----------
 manage_menu() {
   local c
@@ -1003,6 +1040,7 @@ ${CW}What do you want to do?${C0}
   7) Update a panel / Wings
   8) Back up now
   9) Install another panel
+  p) Pelican plugins
   0) Quit
 EOF
     ask c "Choice" "0"
@@ -1017,6 +1055,7 @@ EOF
       7) ask SUBARG "Update which? (${INSTALLED[*]} all)" "all"; ( do_update ) || true ;;
       8) ( do_backup ) || true ;;
       9) return 1 ;;
+      p|P) ask SUBARG "Action (list install update disable uninstall)" "list"; ( do_plugin ) || true ;;
       *) return 0 ;;
     esac
     (( YES )) && return 0
@@ -1026,7 +1065,7 @@ EOF
 }
 
 install_self() { # make 'mcdevs-panel' available even when started with: bash <(curl ...)
-  if [[ -f $0 && $0 != "$SELF_PATH" ]]; then install -m 755 "$0" "$SELF_PATH" 2>/dev/null && return 0; fi
+  if [[ -n $SELF_SRC && -f $SELF_SRC && $SELF_SRC != "$SELF_PATH" ]]; then install -m 755 "$SELF_SRC" "$SELF_PATH" 2>/dev/null && return 0; fi
   [[ -x $SELF_PATH ]] || { curl -fsSL "$SELF_URL" -o "$SELF_PATH" 2>/dev/null && chmod 755 "$SELF_PATH" || warn "Could not install the mcdevs-panel command."; }
 }
 
@@ -1067,6 +1106,7 @@ main() {
     update) do_update; exit 0 ;;
     status) show_status; exit 0 ;;
     user)   do_user; exit 0 ;;
+    plugin) do_plugin; exit 0 ;;
     self-update) self_update; exit 0 ;;
     manage) banner; manage_menu || true; exit 0 ;;
   esac
