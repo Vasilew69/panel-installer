@@ -78,7 +78,7 @@ rand_pass() { openssl rand -base64 18 | tr -d '/+=\n'; }
 cred() { printf '%s\n' "$*" >> "$CRED"; chmod 600 "$CRED"; }
 
 # ---------- defaults / flag parsing ----------
-PANELS=""; ADMIN_EMAIL=""; OPT_SSL=""; OPT_FW=""; OPT_F2B=""; OPT_DOCKER=""; OPT_BACKUP=""
+NO_PANELS=0; PANELS=""; ADMIN_EMAIL=""; OPT_SSL=""; OPT_FW=""; OPT_F2B=""; OPT_DOCKER=""; OPT_BACKUP=""
 OPT_JAVA="__ask__"; OPT_SWAP="__ask__"; GAME_PORTS=""; SUBCMD="install"; SUBARG=""
 declare -A DOMAIN=() URL=()
 
@@ -92,7 +92,7 @@ parse_args() {
         if [[ -z $v && $# -gt 0 && ${1:0:2} != -- ]]; then v=$1; shift; fi ;;
     esac
     case $k in
-      --panels)       PANELS=${v//,/ } ;;
+      --panels)       PANELS=${v//,/ }; if [[ $PANELS == none ]]; then PANELS=""; NO_PANELS=1; fi ;;
       --domain)       DOMAIN[__first]=$v ;;
       --domain-*)     DOMAIN[${k#--domain-}]=$v ;;
       --email)        ADMIN_EMAIL=$v ;;
@@ -151,7 +151,7 @@ LABELS=(
   "amp|AMP (CubeCoders)  - needs a paid licence key"
 )
 choose_panels() {
-  if [[ -n $PANELS ]]; then return 0; fi
+  if [[ -n $PANELS || $NO_PANELS == 1 ]]; then return 0; fi
   (( YES )) && die "--yes needs --panels (e.g. --panels pterodactyl,wings)."
   [[ -r /dev/tty ]] || die "No terminal available. Use --panels."
   local i=1 e
@@ -170,7 +170,7 @@ validate_panels() {
   for p in $PANELS; do
     case $p in pterodactyl|wings|pelican|pelican-wings|crafty|pufferpanel|amp) ;; *) die "Unknown panel: $p" ;; esac
   done
-  [[ -n $PANELS ]] || die "No panel selected."
+  [[ -n $PANELS || $NO_PANELS == 1 ]] || die "No panel selected."
   if has wings && has pelican-wings; then die "Pterodactyl Wings and Pelican Wings both use ports 8080/2022. Pick one per server."; fi
   local n8080=0; for p in wings pelican-wings pufferpanel amp; do has "$p" && n8080=$((n8080+1)); done
   (( n8080 <= 1 )) || die "Wings, PufferPanel and AMP all default to port 8080. Install them on separate servers."
@@ -296,7 +296,13 @@ install_java() {
 # ---------- security ----------
 FW_PORTS=()
 fw_add() { FW_PORTS+=("$@"); }
-ssh_port() { local p; p=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}'); echo "${p:-22}"; }
+ssh_port() {
+  # no early "exit" in awk: it would SIGPIPE sshd and trip "pipefail"; sshd -T may also print nothing
+  local p; p=$(sshd -T 2>/dev/null | awk '/^port /{print $2}') || true
+  p=${p%%$'\n'*}
+  [[ $p =~ ^[0-9]+$ ]] || p=22
+  echo "$p"
+}
 
 setup_firewall() {
   [[ $OPT_FW == 1 ]] || return 0
@@ -556,7 +562,7 @@ install_pterodactyl() {
   mkdir -p "$dir"; cd "$dir"
   curl -fsSL https://github.com/pterodactyl/panel/releases/latest/download/panel.tar.gz | tar -xz
   chmod -R 755 storage/* bootstrap/cache/
-  cp -n .env.example .env
+  [[ -f .env ]] || cp .env.example .env
   COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction -q
   php artisan key:generate --force -q
   nginx_vhost_php pterodactyl "$dir" "$dom"
@@ -582,7 +588,7 @@ install_pelican() {
   mkdir -p "$dir"; cd "$dir"
   curl -fsSL https://github.com/pelican-dev/panel/releases/latest/download/panel.tar.gz | tar -xz
   chmod -R 755 storage/* bootstrap/cache/
-  cp -n .env.example .env
+  [[ -f .env ]] || cp .env.example .env
   COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction -q
   php artisan key:generate --force -q
   nginx_vhost_php pelican "$dir" "$dom"
@@ -787,7 +793,7 @@ main() {
   banner
   choose_panels; validate_panels; collect_answers; confirm_plan
   mkdir -p "$(dirname "$LOG")"; exec > >(tee -a "$LOG") 2>&1
-  : > "$CRED"; chmod 600 "$CRED"
+  touch "$CRED"; chmod 600 "$CRED"   # append, never wipe logins from an earlier run
   cred "# ${BRAND} panel installer - $(date -u +%FT%TZ) - keep this file private"
 
   install_base
