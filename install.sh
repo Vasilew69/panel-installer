@@ -206,11 +206,25 @@ collect_answers() {
   TZ_NAME=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC); TZ_NAME=${TZ_NAME:-UTC}
 }
 
+panel_summary() { # "Pterodactyl + Wings", "Pelican + Pelican Wings", others by name
+  local out=() p
+  for p in $PANELS; do
+    case $p in
+      pterodactyl) has wings && out+=("Pterodactyl + Wings") || out+=("Pterodactyl") ;;
+      wings)       has pterodactyl || out+=("Wings") ;;
+      pelican)     has pelican-wings && out+=("Pelican + Pelican Wings") || out+=("Pelican") ;;
+      pelican-wings) has pelican || out+=("Pelican Wings") ;;
+      crafty) out+=("Crafty Controller") ;; pufferpanel) out+=("PufferPanel") ;; amp) out+=("AMP") ;;
+    esac
+  done
+  local IFS=','; echo "${out[*]}" | sed 's/,/, /g'
+}
+
 confirm_plan() {
   echo
   echo "${CW}Plan${C0}"
   echo "  OS:         $OSID $OSVER ($ARCH)"
-  echo "  Panels:     $PANELS"
+  echo "  Panels:     $(panel_summary)"
   local p; for p in "${!DOMAIN[@]}"; do [[ $p == __first ]] || echo "  Domain $p: ${DOMAIN[$p]:-<server IP>}"; done
   echo "  SSL: $([[ $OPT_SSL == 1 ]] && echo yes || echo no) | Firewall: $([[ $OPT_FW == 1 ]] && echo yes || echo no) | Fail2ban: $([[ $OPT_F2B == 1 ]] && echo yes || echo no) | Docker: $([[ $OPT_DOCKER == 1 ]] && echo yes || echo no)"
   echo "  Java: ${OPT_JAVA:-none} | Swap: ${OPT_SWAP}G | Backups: $([[ $OPT_BACKUP == 1 ]] && echo yes || echo no)"
@@ -342,15 +356,23 @@ install_php_stack() {
   info "Installing PHP ${PHP_VER}, MariaDB, Redis, Nginx, Composer (takes a few minutes)"
   install_nginx
   if [[ $FAMILY == debian ]]; then
-    if ! apt-cache show "php${PHP_VER}-fpm" >/dev/null 2>&1; then
+    php_candidate() { apt-cache policy "php${1}-fpm" 2>/dev/null | grep -q 'Candidate: [0-9]'; }
+    if ! php_candidate "$PHP_VER"; then
       install -d -m 755 /etc/apt/keyrings
       if [[ $OSID == ubuntu ]]; then
-        add-apt-repository -y ppa:ondrej/php >/dev/null
+        add-apt-repository -y ppa:ondrej/php >/dev/null 2>&1 || warn "Could not add the ondrej/php PPA."
       else
-        curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg
+        curl -fsSL https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg || warn "Could not fetch the Sury PHP key."
         echo "deb [signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ ${CODENAME} main" > /etc/apt/sources.list.d/sury-php.list
       fi
-      pkg_update
+      pkg_update || true
+    fi
+    if ! php_candidate "$PHP_VER"; then
+      # Newer/unsupported release (e.g. Ubuntu 26.04): the PHP repos have no PHP 8.3 for it. Use the PHP the distro ships.
+      local dv; dv=$(apt-cache depends php-fpm 2>/dev/null | grep -o 'php[0-9]\.[0-9]*-fpm' | head -1 | sed 's/^php//; s/-fpm$//')
+      [[ -n $dv ]] || die "No PHP 8.2+ package found for ${OSID} ${OSVER}. Use Ubuntu 22.04/24.04 or Debian 11/12."
+      warn "PHP ${PHP_VER} is not available on ${OSID} ${OSVER}. Using the distro PHP ${dv} instead (panel compatibility not guaranteed, Pterodactyl officially supports 8.1-8.3)."
+      PHP_VER=$dv; FPM_SVC="php${PHP_VER}-fpm"; FPM_SOCK="/run/php/php${PHP_VER}-fpm.sock"
     fi
     local ext; local pk=()
     for ext in cli fpm common gd mysql mbstring bcmath xml curl zip intl sqlite3; do pk+=("php${PHP_VER}-${ext}"); done
