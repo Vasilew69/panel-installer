@@ -1854,11 +1854,13 @@ summary() {
 # panel  = Pterodactyl + Wings + SSL, node set up, handover guide
 PACKAGE=""; GAME=""; GNAME=""; GVER=""; GRAM=""; EULA=0; GSLT=${MCDEVS_GSLT:-}; FIVEM_KEY=${MCDEVS_FIVEM_KEY:-}
 GPASS=${MCDEVS_SERVER_PASS:-}; MODS=""; SSH_KEYS_ONLY=""
-GAME_USER=mcgame
+GAME_USER=""   # set per server by game_user: one server's user cannot touch another's files
+GAME_HOMES=/opt/mcdevs/home
+GAME_HOME=""
 GAME_ROOT=/opt/mcdevs/servers
 GAME_CONF=/etc/mcdevs/games
 GAME_BACKUPS="$BACKUP_DIR/games"
-STEAMCMD_DIR=/opt/mcdevs/steamcmd
+STEAMCMD_DIR=""
 HANDOVER=/root/mcdevs-handover.md
 UA="mcdevs-installer/$SCRIPT_VERSION"
 GAMES="paper folia purpur spigot bukkit fabric forge neoforge velocity bungeecord rust palworld fivem valheim cs2"
@@ -1869,7 +1871,11 @@ is_steam() { [[ " rust palworld valheim cs2 " == *" $1 "* ]]; }
 game_names() { local f; for f in "$GAME_CONF"/*.conf; do [[ -f $f ]] && basename "$f" .conf; done; return 0; }
 dl() { curl -fsSL --retry 3 -A "$UA" "$@"; }
 jget() { dl "$1" | python3 -I -c "import json,sys;d=json.load(sys.stdin);print($2)"; }
-as_game() { ( cd "${GDIR:-/}" && runuser -u "$GAME_USER" -- setsid --wait env HOME=/opt/mcdevs/home "$@" ); }
+game_user() { GAME_USER="mcg-$1"; GAME_HOME="$GAME_HOMES/$1"; STEAMCMD_DIR="$GAME_HOME/steamcmd"; }
+as_game() { ( cd "${GDIR:-/}" && runuser -u "$GAME_USER" -- setsid --wait env HOME="$GAME_HOME" "$@" ); }
+# root never writes inside a server folder (a link planted there would be followed): these two write as its user
+gdl()  { local out=$1; shift; as_game curl -fsSL --retry 3 -A "$UA" -o "$out" "$@"; }   # gdl FILE URL
+gput() { as_game bash -c 'umask 027; cat > "$1"' _ "$1"; }                               # ... | gput FILE
 
 game_ports() { # GAME -> firewall ports it needs. RCON ports are never opened.
   case $1 in
@@ -1895,7 +1901,7 @@ game_check() { # validate the choice BEFORE anything is installed
   fi
   [[ " $GAMES " == *" $GAME "* ]] || die "Unknown game: $GAME. Supported: $GAMES"
   GNAME=${GNAME:-$GAME}
-  [[ $GNAME =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "--name: lowercase letters, digits, - and _ only (max 32)."
+  [[ $GNAME =~ ^[a-z0-9][a-z0-9_-]{0,27}$ ]] || die "--name: lowercase letters, digits, - and _ only (max 28)."
   [[ ! -e $GAME_CONF/$GNAME.conf ]] || die "A server called '$GNAME' already exists. Pick another --name."
   [[ -z $GVER || $GVER =~ ^[A-Za-z0-9._-]{1,32}$ ]] || die "Invalid --game-version."
   if { is_steam "$GAME" || [[ $GAME == fivem ]]; } && [[ $ARCH != amd64 ]]; then die "$GAME only runs on x86_64 (this server is $ARCH)."; fi
@@ -1982,8 +1988,8 @@ PY
 ) || die "Could not find a $1 build ${GVER:+for $GVER}."
   local channel url sum; read -r GVER channel url sum <<<"$out"
   [[ $channel == STABLE || $channel == RECOMMENDED ]] || warn "$1 $GVER has no stable build yet, using a $channel build."
-  dl "$url" -o "$GDIR/server.jar"
-  echo "$sum  $GDIR/server.jar" | sha256sum -c - >/dev/null || die "Checksum of the downloaded $1 jar is wrong."
+  gdl server.jar "$url" || die "Download of the $1 jar failed."
+  ( cd "$GDIR" && echo "$sum  server.jar" | sha256sum -c - >/dev/null ) || die "Checksum of the downloaded $1 jar is wrong."
 }
 
 install_mc_files() { # fills GDIR with the server, sets GVER, JAVA_BIN, RUNCMD
@@ -1991,26 +1997,26 @@ install_mc_files() { # fills GDIR with the server, sets GVER, JAVA_BIN, RUNCMD
   pkg_install python3 >/dev/null
   case $GAME in
     velocity) fill_download velocity ;;
-    bungeecord) GVER=latest; dl https://hub.spigotmc.org/jenkins/job/BungeeCord/lastSuccessfulBuild/artifact/bootstrap/target/BungeeCord.jar -o "$GDIR/server.jar" ;;
+    bungeecord) GVER=latest; gdl server.jar https://hub.spigotmc.org/jenkins/job/BungeeCord/lastSuccessfulBuild/artifact/bootstrap/target/BungeeCord.jar ;;
     paper|folia) fill_download "$GAME"; jv=$(mc_java_for "$GVER") ;;
     *) GVER=${GVER:-$(mc_latest)}; jv=$(mc_java_for "$GVER") ;;
   esac
   install_game_java "$jv"
   local mem="-Xms${GRAM}G -Xmx${GRAM}G"
   case $GAME in
-    purpur) dl "https://api.purpurmc.org/v2/purpur/$GVER/latest/download" -o "$GDIR/server.jar" ;;
+    purpur) gdl server.jar "https://api.purpurmc.org/v2/purpur/$GVER/latest/download" ;;
     fabric)
       local loader inst
       loader=$(jget https://meta.fabricmc.net/v2/versions/loader '[x for x in d if x["stable"]][0]["version"]')
       inst=$(jget https://meta.fabricmc.net/v2/versions/installer '[x for x in d if x["stable"]][0]["version"]')
-      dl "https://meta.fabricmc.net/v2/versions/loader/$GVER/$loader/$inst/server/jar" -o "$GDIR/server.jar" ;;
+      gdl server.jar "https://meta.fabricmc.net/v2/versions/loader/$GVER/$loader/$inst/server/jar" ;;
     spigot|bukkit)
       info "Building $GAME $GVER with BuildTools (10-20 minutes)"
-      local b=/opt/mcdevs/buildtools; install -d -o "$GAME_USER" -g "$GAME_USER" "$b"
+      local b="$GAME_HOME/buildtools"; as_game mkdir -p "$b"
       ( GDIR=$b; as_game curl -fsSL --retry 3 -A "$UA" -o BuildTools.jar https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar ) || die "BuildTools download failed."
       local t=spigot; [[ $GAME == bukkit ]] && t=craftbukkit
       ( GDIR=$b; as_game "$JAVA_BIN" -Xmx1G -jar BuildTools.jar --rev "$GVER" --compile "$t" >/var/log/mcdevs-buildtools.log 2>&1 ) || die "BuildTools failed, see /var/log/mcdevs-buildtools.log"
-      local jar; jar=$(ls -t "$b/$t-"*.jar | head -1); install -m 644 "$jar" "$GDIR/server.jar" ;;
+      local jar; jar=$(ls -t "$b/$t-"*.jar | head -1); as_game cp -- "$jar" "$GDIR/server.jar" ;;
     forge|neoforge)
       local url
       if [[ $GAME == forge ]]; then
@@ -2029,12 +2035,12 @@ print(vs[-1] if vs else "")' "$GVER")
         [[ $v != *-* ]] || warn "NeoForge $v is a beta build (no stable one for $GVER yet)."
         url="https://maven.neoforged.net/releases/net/neoforged/neoforge/$v/neoforge-$v-installer.jar"
       fi
-      dl "$url" -o "$GDIR/installer.jar"; chown -R "$GAME_USER:$GAME_USER" "$GDIR"
-      as_game "$JAVA_BIN" -jar installer.jar --installServer >"$GDIR/installer.log" 2>&1 || die "$GAME installer failed, see $GDIR/installer.log"
-      rm -f "$GDIR/installer.jar" ;;
+      gdl installer.jar "$url" || die "Download of the $GAME installer failed."
+      as_game "$JAVA_BIN" -jar installer.jar --installServer >"/var/log/mcdevs-installer-$GNAME.log" 2>&1 || die "$GAME installer failed, see /var/log/mcdevs-installer-$GNAME.log"
+      as_game rm -f installer.jar ;;
   esac
   if [[ -f $GDIR/run.sh ]]; then
-    echo "$mem" > "$GDIR/user_jvm_args.txt"
+    echo "$mem" | gput user_jvm_args.txt
     RUNCMD="export PATH=$(dirname "$JAVA_BIN"):\$PATH; exec bash run.sh nogui"
   else
     local jar=server.jar
@@ -2047,17 +2053,16 @@ print(vs[-1] if vs else "")' "$GVER")
 
 mc_config() { # basic config: EULA, and sensible server.properties (Secure only tunes them)
   is_proxy "$GAME" && return 0
-  echo "eula=true" > "$GDIR/eula.txt"
+  echo "eula=true" | gput eula.txt
   [[ $1 == 1 ]] || return 0
-  [[ -f $GDIR/server.properties ]] || printf 'view-distance=8\nsimulation-distance=6\nenable-command-block=false\nmax-players=20\nmotd=%s server\nwhite-list=false\nonline-mode=true\n' "$GNAME" > "$GDIR/server.properties"
+  [[ -f $GDIR/server.properties ]] || printf 'view-distance=8\nsimulation-distance=6\nenable-command-block=false\nmax-players=20\nmotd=%s server\nwhite-list=false\nonline-mode=true\n' "$GNAME" | gput server.properties
 }
 
 steam_install() { # APPID -> installs/updates into GDIR (anonymous login)
   if [[ $FAMILY == debian ]]; then pkg_install lib32gcc-s1 >/dev/null; else pkg_install glibc.i686 libstdc++.i686 >/dev/null; fi
   if [[ ! -x $STEAMCMD_DIR/steamcmd.sh ]]; then
-    install -d -o "$GAME_USER" -g "$GAME_USER" "$STEAMCMD_DIR"
-    dl https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar -xz -C "$STEAMCMD_DIR"
-    chown -R "$GAME_USER:$GAME_USER" "$STEAMCMD_DIR"
+    as_game mkdir -p "$STEAMCMD_DIR"
+    dl https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | as_game tar -xz -C "$STEAMCMD_DIR"
   fi
   info "Downloading the game with SteamCMD (can take a long time)"
   local t; for t in 1 2 3; do   # SteamCMD often fails on its very first run while it updates itself
@@ -2075,9 +2080,11 @@ install_steam_files() {
       RUNCMD="export LD_LIBRARY_PATH=$GDIR:$GDIR/RustDedicated_Data/Plugins/x86_64; exec ./RustDedicated -batchmode +server.port 28015 +server.queryport 28017 +server.identity $GNAME +server.hostname \"$GNAME\" +server.maxplayers 50 +server.worldsize 3500 +server.saveinterval 300 +rcon.ip 127.0.0.1 +rcon.port 28016 +rcon.web 1 +rcon.password $GPASS -logfile -" ;;
     palworld)
       steam_install 2394010
-      local cfg="$GDIR/Pal/Saved/Config/LinuxServer"; mkdir -p "$cfg"
+      local cfg="$GDIR/Pal/Saved/Config/LinuxServer" ini; as_game mkdir -p "$cfg"
       if [[ ! -s $cfg/PalWorldSettings.ini && -f $GDIR/DefaultPalWorldSettings.ini ]]; then
-        sed -n '/^\[/,$p' "$GDIR/DefaultPalWorldSettings.ini" | sed "s/AdminPassword=\"[^\"]*\"/AdminPassword=\"$GPASS\"/" > "$cfg/PalWorldSettings.ini"
+        ini=$(sed -n '/^\[/,$p' "$GDIR/DefaultPalWorldSettings.ini")   # replaced in bash, so the password is in no process list
+        [[ ! $ini =~ AdminPassword=\"[^\"]*\" ]] || ini=${ini/"${BASH_REMATCH[0]}"/AdminPassword=\"$GPASS\"}
+        printf '%s\n' "$ini" | gput "$cfg/PalWorldSettings.ini"
       fi
       RUNCMD="exec ./PalServer.sh -port=8211 -useperfthreads -NoAsyncLoadingThread -UseMultithreadForDS" ;;
     valheim)
@@ -2086,8 +2093,8 @@ install_steam_files() {
       RUNCMD="export LD_LIBRARY_PATH=$GDIR/linux64 SteamAppId=892970; exec ./valheim_server.x86_64 -nographics -batchmode -name \"$GNAME\" -port 2456 -world Dedicated -password $GPASS -public 1 -savedir $GDIR/saves" ;;
     cs2)
       steam_install 730
-      install -d /opt/mcdevs/home/.steam/sdk64; ln -sf "$STEAMCMD_DIR/linux64/steamclient.so" /opt/mcdevs/home/.steam/sdk64/steamclient.so
-      chown -R "$GAME_USER:$GAME_USER" /opt/mcdevs/home
+      as_game mkdir -p "$GAME_HOME/.steam/sdk64"
+      as_game ln -sf "$STEAMCMD_DIR/linux64/steamclient.so" "$GAME_HOME/.steam/sdk64/steamclient.so"
       RUNCMD="exec ./game/cs2.sh -dedicated -port 27015 +map de_dust2 +sv_setsteamaccount $GSLT" ;;
   esac
 }
@@ -2096,9 +2103,9 @@ install_fivem_files() {
   pkg_install python3 xz-utils >/dev/null 2>&1 || pkg_install python3 xz >/dev/null
   local url; url=$(jget https://changelogs-live.fivem.net/api/changelog/versions/linux/server 'd["recommended_download"]')
   GVER=$(jget https://changelogs-live.fivem.net/api/changelog/versions/linux/server 'd["recommended"]')
-  mkdir -p "$GDIR/fxserver"; dl "$url" | tar -xJ -C "$GDIR/fxserver"
-  git clone -q --depth 1 https://github.com/citizenfx/cfx-server-data.git "$GDIR/server-data"
-  cat > "$GDIR/server-data/server.cfg" <<EOF
+  as_game mkdir -p fxserver; dl "$url" | as_game tar -xJ -C fxserver
+  as_game git clone -q --depth 1 https://github.com/citizenfx/cfx-server-data.git server-data
+  gput server-data/server.cfg <<EOF
 # FiveM server config (${BRAND}). Restart after editing: mcdevs-panel game restart $GNAME
 endpoint_add_tcp "0.0.0.0:30120"   # game port (TCP)
 endpoint_add_udp "0.0.0.0:30120"   # game port (UDP)
@@ -2112,7 +2119,7 @@ ensure basic-gamemode
 ensure hardcap
 sv_licenseKey "$FIVEM_KEY"         # your key from keymaster.fivem.net (secret)
 EOF
-  chmod 600 "$GDIR/server-data/server.cfg"
+  as_game chmod 600 server-data/server.cfg
   RUNCMD="cd server-data && exec ../fxserver/run.sh +exec server.cfg"
 }
 
@@ -2139,7 +2146,8 @@ StartLimitBurst=10
 [Service]
 User=$GAME_USER
 Group=$GAME_USER
-Environment=HOME=/opt/mcdevs/home
+Environment=HOME=$GAME_HOME
+ProtectProc=invisible
 WorkingDirectory=$GAME_ROOT/$n
 ExecStart=/bin/bash $GAME_ROOT/$n/start.sh
 Sockets=mcdevs-$n.socket
@@ -2161,17 +2169,18 @@ EOF
 
 install_game() { # RELIABLE(0|1)
   local reliable=$1
-  id "$GAME_USER" >/dev/null 2>&1 || useradd -r -M -d /opt/mcdevs/home -s /usr/sbin/nologin "$GAME_USER"
-  install -d -m 755 /opt/mcdevs "$GAME_ROOT" "$GAME_CONF"
-  install -d -o "$GAME_USER" -g "$GAME_USER" -m 750 /opt/mcdevs/home
-  GDIR="$GAME_ROOT/$GNAME"; [[ ! -e $GDIR ]] || die "$GDIR already exists (left from an earlier try?). Check it, then remove it."
-  install -d -o "$GAME_USER" -g "$GAME_USER" -m 750 "$GDIR"
+  game_user "$GNAME"; GDIR="$GAME_ROOT/$GNAME"
+  [[ ! -e $GDIR && ! -e $GAME_HOME ]] || die "$GDIR or $GAME_HOME already exists (left from an earlier try?). Check it, then remove it."
+  if id "$GAME_USER" >/dev/null 2>&1; then ! pgrep -u "$GAME_USER" >/dev/null || die "User $GAME_USER still has running processes. Stop them first."
+  else useradd -r -U -M -d "$GAME_HOME" -s /usr/sbin/nologin "$GAME_USER"; fi
+  install -d -m 755 /opt/mcdevs "$GAME_ROOT" "$GAME_CONF" "$GAME_HOMES"
+  install -d -o "$GAME_USER" -g "$GAME_USER" -m 750 "$GAME_HOME" "$GDIR"   # the only root work in these: creating them empty
   info "Installing $GAME server '$GNAME'"
   if is_mc "$GAME"; then install_mc_files; mc_config "$reliable"
   elif is_steam "$GAME"; then install_steam_files
   else install_fivem_files; fi
-  printf '#!/usr/bin/env bash\n# start command of %s. Change flags here, then: mcdevs-panel game restart %s\ncd "$(dirname "$0")" || exit 1\n%s\n' "$GNAME" "$GNAME" "$RUNCMD" > "$GDIR/start.sh"
-  chmod 750 "$GDIR/start.sh"; chown -R "$GAME_USER:$GAME_USER" "$GDIR"
+  printf '#!/usr/bin/env bash\n# start command of %s. Change flags here, then: mcdevs-panel game restart %s\ncd "$(dirname "$0")" || exit 1\n%s\n' "$GNAME" "$GNAME" "$RUNCMD" | gput start.sh
+  as_game chmod 750 start.sh
   printf 'GAME=%s\nVERSION=%s\nRELIABLE=%s\n' "$GAME" "$GVER" "$reliable" > "$GAME_CONF/$GNAME.conf"
   local m; for m in ${MODS//,/ }; do game_addmod "$GNAME" "$m"; done
   game_unit "$GNAME" "$reliable"
@@ -2189,9 +2198,11 @@ install_game() { # RELIABLE(0|1)
 game_load() { # NAME -> sets GAME, GDIR
   [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ && -f $GAME_CONF/$1.conf ]] || die "No game server called '$1'. Installed: $(game_names | tr '\n' ' ')"
   GAME=$(sed -n 's/^GAME=//p' "$GAME_CONF/$1.conf"); GNAME=$1; GDIR="$GAME_ROOT/$1"
+  game_user "$1"
 }
 game_addmod() { # NAME URL -> Minecraft plugin/mod jar, downloaded as the game user
   local n=$1 url=$2 sub file g
+  game_user "$n"
   g=$(sed -n 's/^GAME=//p' "$GAME_CONF/$n.conf" 2>/dev/null)
   case $g in fabric|forge|neoforge) sub=mods ;; paper|folia|purpur|spigot|bukkit|velocity|bungeecord) sub=plugins ;; *) die "Adding mods by link works for Minecraft only." ;; esac
   file=${url%%\?*}; file=${file##*/}

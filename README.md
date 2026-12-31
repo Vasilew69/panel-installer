@@ -33,6 +33,8 @@ The handover guide is written to `/root/mcdevs-handover.md`.
 - Password login stays on unless an SSH key exists and you confirm keys-only (or pass `--ssh-keys-only`).
 - One server per default port: a second server using the same port is refused.
 - BungeeCord listens on its default port 25577.
+- Every server runs as its own user (`mcg-NAME`, name up to 28 characters), so one server cannot touch another's files.
+- Server passwords and the CS2 token are passed to Rust, Valheim and CS2 on their command line. Game servers cannot see each other's processes (needs systemd 247+, so not on Rocky/Alma 8), but **any login user on the VPS can**. Give shell access only to people you trust with them.
 
 ```bash
 sudo mcdevs-panel game list
@@ -72,15 +74,16 @@ Pterodactyl/Pelican/Wings are Linux-only; the `wsl` option sets up WSL2 + Ubuntu
 
 | What | Result |
 |---|---|
-| Quick: Paper, Velocity | installed and listening |
-| Secure: Fabric | auto-restart and world backup worked |
-| Forge, NeoForge | running and listening (Forge logs a non-fatal SystemInfo error) |
-| Folia, Purpur, BungeeCord, Valheim | installed; start or port not fully confirmed |
-| Restore, same-port refusal | fixed or added after the last run, **not re-tested** |
-| FiveM, Rust, Palworld, CS2, Spigot, Bukkit, custom | not tested |
-| Panel package and the other panels | **not tested** |
+| Paper, Folia, Purpur, Forge, NeoForge, Spigot, Velocity (Ubuntu) | installed and listening |
+| Fabric and BungeeCord side by side (Debian) | separate users, no access to each other's files |
+| Backup, restore, addmod, same-port refusal, auto-restart after a crash and a container reboot (Debian) | worked |
+| Valheim (Rocky) | installed through SteamCMD; query port 2457 listening, game port 2456 not checked |
+| `game update` | not tested |
+| FiveM (Rocky) | installs; not confirmed running (needs a real licence key) |
+| Rust, Palworld, CS2, Bukkit, custom | not tested |
+| Panel package and the other panels | **not tested** (one Panel run stopped halfway when the test PC ran out of memory) |
 | Real SSL, public ports, VPS reboot, SSH keys-only login | not tested |
-| Windows backup/restore | tested on a fake folder only; scheduling and update not run |
+| Windows backup/restore | tested on a fake folder only; scheduling, update and folder locking not run as admin |
 
 Test on a throwaway VPS before using it on a client server.
 
