@@ -2170,10 +2170,10 @@ EOF
 install_game() { # RELIABLE(0|1)
   local reliable=$1
   game_user "$GNAME"; GDIR="$GAME_ROOT/$GNAME"
-  [[ ! -e $GDIR && ! -e $GAME_HOME ]] || die "$GDIR or $GAME_HOME already exists (left from an earlier try?). Check it, then remove it."
+  install -d -o root -g root -m 755 /opt/mcdevs "$GAME_ROOT" "$GAME_CONF" "$GAME_HOMES"
+  [[ ! -e $GDIR && ! -L $GDIR && ! -e $GAME_HOME && ! -L $GAME_HOME ]] || die "$GDIR or $GAME_HOME already exists (left from an earlier try?). Check it, then remove it."
   if id "$GAME_USER" >/dev/null 2>&1; then ! pgrep -u "$GAME_USER" >/dev/null || die "User $GAME_USER still has running processes. Stop them first."
   else useradd -r -U -M -d "$GAME_HOME" -s /usr/sbin/nologin "$GAME_USER"; fi
-  install -d -m 755 /opt/mcdevs "$GAME_ROOT" "$GAME_CONF" "$GAME_HOMES"
   install -d -o "$GAME_USER" -g "$GAME_USER" -m 750 "$GAME_HOME" "$GDIR"   # the only root work in these: creating them empty
   info "Installing $GAME server '$GNAME'"
   if is_mc "$GAME"; then install_mc_files; mc_config "$reliable"

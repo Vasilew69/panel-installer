@@ -239,7 +239,8 @@ function Test-OthersWrite($dir) { # can anyone besides admins, SYSTEM or Trusted
 function Protect-Dir($dir) { # only admins and SYSTEM: SYSTEM tasks run code from these folders
   $acl = New-Object Security.AccessControl.DirectorySecurity
   $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
-  if (-not (Test-Path -LiteralPath $dir)) { [IO.Directory]::CreateDirectory($dir, $acl) | Out-Null; return } # protected from the first moment
+  if (-not (Test-Path -LiteralPath $dir)) { [IO.Directory]::CreateDirectory($dir, $acl) | Out-Null } # protected from the first moment
+  # checked even right after creating: CreateDirectory silently accepts a folder someone else made first
   # locking a folder afterwards does not undo what somebody already put in it, so refuse it instead
   if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Die "$dir is a link, refusing to use it." }
   $owner = (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value
