@@ -1164,7 +1164,7 @@ json.dump(d,open(f,"w"),indent=2)' "$f" "$3"; then systemctl restart crafty
 pufferpanel_set_port() { # PORT
   local f=/etc/pufferpanel/config.json
   command -v python3 >/dev/null 2>&1 || pkg_install python3
-  python3 -c 'import json,sys
+  python3 -I -c 'import json,sys
 f,p=sys.argv[1],sys.argv[2]
 d=json.load(open(f))
 d.setdefault("web",{})["host"]="0.0.0.0:"+p
@@ -1868,7 +1868,7 @@ is_proxy() { [[ $1 == velocity || $1 == bungeecord ]]; }
 is_steam() { [[ " rust palworld valheim cs2 " == *" $1 "* ]]; }
 game_names() { local f; for f in "$GAME_CONF"/*.conf; do [[ -f $f ]] && basename "$f" .conf; done; return 0; }
 dl() { curl -fsSL --retry 3 -A "$UA" "$@"; }
-jget() { dl "$1" | python3 -c "import json,sys;d=json.load(sys.stdin);print($2)"; }
+jget() { dl "$1" | python3 -I -c "import json,sys;d=json.load(sys.stdin);print($2)"; }
 as_game() { ( cd "${GDIR:-/}" && runuser -u "$GAME_USER" -- setsid --wait env HOME=/opt/mcdevs/home "$@" ); }
 
 game_ports() { # GAME -> firewall ports it needs. RCON ports are never opened.
@@ -1947,7 +1947,7 @@ install_game_java() { # MAJOR -> sets JAVA_BIN. Temurin first (it has Java 25, m
 }
 
 mc_java_for() { # MC_VERSION -> Java major that Mojang's manifest asks for
-  local u; u=$(dl https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c 'import json,sys
+  local u; u=$(dl https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -I -c 'import json,sys
 for v in json.load(sys.stdin)["versions"]:
     if v["id"]==sys.argv[1]: print(v["url"])' "$1")
   [[ -n $u ]] || die "Minecraft version $1 does not exist."
@@ -1957,7 +1957,7 @@ mc_latest() { jget https://piston-meta.mojang.com/mc/game/version_manifest_v2.js
 
 fill_download() { # PROJECT VERSION(optional) -> downloads the newest stable build to server.jar, sets GVER
   local out
-  out=$(python3 - "$1" "$GVER" "$UA" <<'PY'
+  out=$(python3 -I - "$1" "$GVER" "$UA" <<'PY'
 import json, sys, urllib.request
 proj, want, ua = sys.argv[1:]
 def get(u):
@@ -2007,10 +2007,9 @@ install_mc_files() { # fills GDIR with the server, sets GVER, JAVA_BIN, RUNCMD
     spigot|bukkit)
       info "Building $GAME $GVER with BuildTools (10-20 minutes)"
       local b=/opt/mcdevs/buildtools; install -d -o "$GAME_USER" -g "$GAME_USER" "$b"
-      dl https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar -o "$b/BuildTools.jar"
-      chown "$GAME_USER:$GAME_USER" "$b/BuildTools.jar"
+      ( GDIR=$b; as_game curl -fsSL --retry 3 -A "$UA" -o BuildTools.jar https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar ) || die "BuildTools download failed."
       local t=spigot; [[ $GAME == bukkit ]] && t=craftbukkit
-      ( GDIR=$b; as_game "$JAVA_BIN" -Xmx1G -jar BuildTools.jar --rev "$GVER" --compile "$t" >"$b/build.log" 2>&1 ) || die "BuildTools failed, see $b/build.log"
+      ( GDIR=$b; as_game "$JAVA_BIN" -Xmx1G -jar BuildTools.jar --rev "$GVER" --compile "$t" >/var/log/mcdevs-buildtools.log 2>&1 ) || die "BuildTools failed, see /var/log/mcdevs-buildtools.log"
       local jar; jar=$(ls -t "$b/$t-"*.jar | head -1); install -m 644 "$jar" "$GDIR/server.jar" ;;
     forge|neoforge)
       local url
@@ -2019,7 +2018,7 @@ install_mc_files() { # fills GDIR with the server, sets GVER, JAVA_BIN, RUNCMD
         [[ -n $v ]] || die "Forge has no build for Minecraft $GVER."
         url="https://maven.minecraftforge.net/net/minecraftforge/forge/$GVER-$v/forge-$GVER-$v-installer.jar"
       else
-        v=$(dl https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml | python3 -c 'import re,sys
+        v=$(dl https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml | python3 -I -c 'import re,sys
 mc=sys.argv[1].split(".");
 if mc[0]=="1": pre="%s.%s." % (mc[1], mc[2] if len(mc)>2 else "0")
 else: pre="%s.%s.%s." % (mc[0], mc[1], mc[2] if len(mc)>2 else "0")
@@ -2197,7 +2196,7 @@ game_addmod() { # NAME URL -> Minecraft plugin/mod jar, downloaded as the game u
   case $g in fabric|forge|neoforge) sub=mods ;; paper|folia|purpur|spigot|bukkit|velocity|bungeecord) sub=plugins ;; *) die "Adding mods by link works for Minecraft only." ;; esac
   file=${url%%\?*}; file=${file##*/}
   [[ $url == https://* && $file =~ ^[A-Za-z0-9._+-]+\.jar$ ]] || die "Give an https link that ends in .jar (got: $url)"
-  install -d -o "$GAME_USER" -g "$GAME_USER" "$GAME_ROOT/$n/$sub"
+  as_game mkdir -p -- "$GAME_ROOT/$n/$sub"   # as the game user: root must not follow its links
   ( GDIR="$GAME_ROOT/$n/$sub"; as_game curl -fsSL -A "$UA" -o "$file" "$url" ) || die "Download failed: $url"
   ok "Added $sub/$file (restart the server to load it)"
 }

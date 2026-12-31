@@ -283,10 +283,11 @@ function Update-Crafty {
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Die 'git not found.' }
   $games = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^javaw?\.exe$' -and "$($_.ExecutablePath) $($_.CommandLine)" -like "*$CraftyRoot\*" })
   if ($games.Count) { Die 'Game servers are running. Stop them in the Crafty panel, then run -Update again.' }
+  Protect-Dir $CraftyRoot
   Backup-Crafty
   Stop-Crafty
   try {
-    git -C $app pull --ff-only
+    git -c core.hooksPath=NUL -C $app pull --ff-only
     if ($LASTEXITCODE -ne 0) { Die 'git pull failed, Crafty was not changed.' }
     & (Join-Path $CraftyRoot '.venv\Scripts\pip.exe') install --no-cache-dir -q -r (Join-Path $app 'requirements.txt')
     if ($LASTEXITCODE -ne 0) { Die 'pip failed. The backup made just now is in the backups folder.' }
@@ -352,7 +353,7 @@ function Install-Crafty {
   $root = $CraftyRoot
   $app = Join-Path $root 'crafty-4'
   $venv = Join-Path $root '.venv'
-  New-Item -ItemType Directory -Force -Path $root | Out-Null
+  Protect-Dir $root   # Crafty runs as SYSTEM: normal users must not be able to change its files
 
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $rel = Invoke-RestMethod 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'mcdevs-installer' }
