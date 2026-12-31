@@ -15,15 +15,31 @@
 #    sudo mcdevs-panel user add|delete|password|email|2fa|list [panel]
 #    sudo mcdevs-panel plugin list|install|update|disable|uninstall [id]   Pelican plugins
 #    sudo mcdevs-panel uninstall <panel>       remove one panel (asks you to type its name; backs up first)
+#    sudo mcdevs-panel uninstall script        remove this installer / mcdevs-panel command (panels keep running)
 #    sudo mcdevs-panel update <panel|wings|all>   update a panel, a Wings daemon, or everything
 #    sudo mcdevs-panel migrate-v2              move an installed Pterodactyl 1.x panel to 2.x (backs up, keeps 1.x for rollback)
 #    sudo mcdevs-panel backup                  run a backup now
 #    sudo mcdevs-panel self-update             fetch the newest version of this script
+#    sudo mcdevs-panel game list|start|stop|restart|logs|console|update|backup|restore|addmod NAME
+#
+#  VPS packages:
+#    sudo bash install.sh --package quick  --game paper --accept-eula     one game server, firewall, SSH security
+#    sudo bash install.sh --package secure --game rust                    + restart on crash/reboot, nightly backups
+#    sudo bash install.sh --package panel  --domain panel.example.com --email me@example.com    Pterodactyl + Wings + SSL
+#    --game ID            paper folia purpur spigot bukkit fabric forge neoforge velocity bungeecord rust palworld fivem valheim cs2
+#    --name N             name of the server (default: the game)   --game-version V   --ram GB
+#    --accept-eula        Minecraft EULA   --gslt T  (CS2)   --fivem-key K   (or env MCDEVS_GSLT / MCDEVS_FIVEM_KEY)
+#    --mods URL,URL       plugin/mod jars to add (Minecraft)       --ssh-keys-only   turn SSH password login off
 #
 #  Flags (all optional, anything missing is asked in the menu unless --yes):
 #    --panels LIST        pterodactyl,wings,pelican,pelican-wings,crafty,pufferpanel,amp
 #    --domain D           domain for the first web panel (empty = server IP)
 #    --domain-NAME D      domain for one panel, e.g. --domain-pelican pelican.example.com
+#    --ip A               this server's IPv4 to use in links (default: asked from a list, --yes = public IP)
+#    --port P             web port of the first web panel (default 80; Crafty 8443, PufferPanel 8080 without domain)
+#    --port-NAME P        web port of one panel, e.g. --port-pelican 8081 (with SSL the port stays 80/443)
+#    --wings-port P       Wings API port, default 8080
+#    --sftp-port P        Wings SFTP port, default 2022
 #    --email E            master admin email (also used for Let's Encrypt)
 #    --admin-user U       master admin username (default: admin)
 #    --admin-first N / --admin-last N   master admin first/last name (Pterodactyl)
@@ -33,7 +49,7 @@
 #    --firewall / --no-firewall      UFW (Debian/Ubuntu) or firewalld (Rocky/Alma)
 #    --fail2ban / --no-fail2ban
 #    --docker / --no-docker          Docker is always installed when Wings is selected
-#    --java LIST          8,17,21 (empty or "none" = skip)
+#    --java LIST          8,17,21,25 (empty or "none" = skip)
 #    --swap GB            create a swap file (0 = skip)
 #    --backups / --no-backups        daily DB + config backup, 7 days kept
 #    --game-ports RANGE   game port range to open, default 25565-25665
@@ -42,7 +58,7 @@
 set -Eeuo pipefail
 
 BRAND="Minecraft Devs"
-VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"   # not VERSION: /etc/os-release sets that
 LOG="/var/log/mcdevs-panel-install.log"
 CRED="/root/mcdevs-panel-credentials.txt"
 BACKUP_DIR="/var/backups/mcdevs"
@@ -68,7 +84,7 @@ banner() {
  | |  | | | | | |  __/ (__| |  |  _| |_  | |_| |  __/\ V /\__ \\
  |_|  |_|_|_| |_|\___|\___|_|  |_|  \__| |____/ \___| \_/ |___/
 EOF
-  printf '%s  %s - Game Panel Installer v%s%s\n\n' "$C0$CW" "$BRAND" "$VERSION" "$C0"
+  printf '%s  %s - Game Panel Installer v%s%s\n\n' "$C0$CW" "$BRAND" "$SCRIPT_VERSION" "$C0"
 }
 
 # ---------- prompts (read from the terminal so "curl | bash" works) ----------
@@ -102,28 +118,44 @@ cred() { printf '%s\n' "$*" >> "$CRED"; chmod 600 "$CRED"; }
 
 # ---------- defaults / flag parsing ----------
 NO_PANELS=0; PANELS=""; ADMIN_EMAIL=""; OPT_SSL=""; OPT_FW=""; OPT_F2B=""; OPT_DOCKER=""; OPT_BACKUP=""
-OPT_JAVA="__ask__"; OPT_SWAP="__ask__"; GAME_PORTS=""; SUBCMD="install"; SUBARG=""; SUBARG2=""
+OPT_JAVA="__ask__"; OPT_SWAP="__ask__"; GAME_PORTS=""; SUBCMD="install"; SUBARG=""; SUBARG2=""; SUBARG3=""
 MASTER_USER=""; MASTER_FIRST=""; MASTER_LAST=""; MASTER_PASS=${MCDEVS_ADMIN_PASS:-}; MASTER_GENERATED=0
 SELF_URL="https://raw.githubusercontent.com/Vasilew69/panel-installer/main/install.sh"
-declare -A DOMAIN=() URL=()
+declare -A DOMAIN=() URL=() PORT=() CLAIM=() DEFAULT_TAKEN=()
+OPT_IP=""; PUBLIC_IP=""; WINGS_PORT=""; SFTP_PORT=""; HAD_PANELS=0
 
 parse_args() {
   case ${1:-} in
-    update|migrate-v2|backup|status|manage|user|plugin|uninstall|self-update) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; return 0 ;;
+    update|migrate-v2|backup|status|manage|user|plugin|uninstall|self-update|game|games-backup) SUBCMD=$1; SUBARG=${2:-}; SUBARG2=${3:-}; SUBARG3=${4:-}; [[ " $* " != *" --yes "* ]] || YES=1; return 0 ;;
   esac
   while (( $# )); do
     local k=$1 v=""; shift
     if [[ $k == --*=* ]]; then v=${k#*=}; k=${k%%=*}; fi
     case $k in
-      --panels|--domain|--domain-*|--email|--java|--swap|--game-ports|--admin-user|--admin-first|--admin-last)
+      --panels|--domain|--domain-*|--email|--java|--swap|--game-ports|--admin-user|--admin-first|--admin-last|--webserver|--ip|--port|--port-*|--wings-port|--sftp-port|--package|--game|--name|--game-version|--ram|--gslt|--fivem-key|--mods)
         if [[ -z $v && $# -gt 0 && ${1:0:2} != -- ]]; then v=$1; shift; fi ;;
     esac
     case $k in
+      --package)      PACKAGE=$v ;;
+      --game)         GAME=$v ;;
+      --name)         GNAME=$v ;;
+      --game-version) GVER=$v ;;
+      --ram)          GRAM=$v ;;
+      --accept-eula)  EULA=1 ;;
+      --gslt)         GSLT=$v ;;
+      --fivem-key)    FIVEM_KEY=$v ;;
+      --mods)         MODS=$v ;;
+      --ssh-keys-only) SSH_KEYS_ONLY=1 ;;
       --webserver)    WEBSERVER=$v ;;
       --panels)       PANELS=${v//,/ }; if [[ $PANELS == none ]]; then PANELS=""; NO_PANELS=1; fi ;;
       --domain)       DOMAIN[__first]=$v ;;
       --domain-*)     DOMAIN[${k#--domain-}]=$v ;;
       --email)        ADMIN_EMAIL=$v ;;
+      --ip)           OPT_IP=$v ;;
+      --port)         PORT[__first]=$v ;;
+      --port-*)       PORT[${k#--port-}]=$v ;;
+      --wings-port)   WINGS_PORT=$v ;;
+      --sftp-port)    SFTP_PORT=$v ;;
       --admin-user)   MASTER_USER=$v ;;
       --admin-first)  MASTER_FIRST=$v ;;
       --admin-last)   MASTER_LAST=$v ;;
@@ -136,7 +168,7 @@ parse_args() {
       --docker) OPT_DOCKER=1 ;; --no-docker) OPT_DOCKER=0 ;;
       --backups) OPT_BACKUP=1 ;; --no-backups) OPT_BACKUP=0 ;;
       --yes|-y) YES=1 ;;
-      -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      -h|--help) sed -n '2,/^set -E/{/^#/p}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
       *) die "Unknown option: $k (try --help)" ;;
     esac
   done
@@ -208,9 +240,7 @@ validate_panels() {
   if has pterodactyl && [[ $OSID == ubuntu && ${OSVER:-0} -ge 26 ]]; then
     warn "Ubuntu ${OSVER}: Pterodactyl supports PHP 8.2/8.3 only and this OS ships PHP 8.5. Pelican (PHP 8.4/8.5) is the supported choice here."
   fi
-  if has wings && has pelican-wings; then die "Pterodactyl Wings and Pelican Wings both use ports 8080/2022. Pick one per server."; fi
-  local n8080=0; for p in wings pelican-wings pufferpanel amp; do has "$p" && n8080=$((n8080+1)); done
-  (( n8080 <= 1 )) || die "Wings, PufferPanel and AMP all default to port 8080. Install them on separate servers."
+  if has wings && has pelican-wings; then die "Pterodactyl Wings and Pelican Wings use the same program and service. Pick one per server."; fi
   if [[ $(systemd-detect-virt 2>/dev/null || true) =~ ^(openvz|lxc)$ ]] && { has wings || has pelican-wings; }; then
     warn "This looks like an OpenVZ/LXC VPS. Docker (needed by Wings) usually does not work there."
   fi
@@ -230,8 +260,137 @@ collect_master() { # the first (master) admin account of Pterodactyl / PufferPan
   (( ${#MASTER_PASS} >= 8 )) || die "The password must be at least 8 characters."
 }
 
+# ---------- server IP ----------
+detect_public_ip() {
+  [[ -n $PUBLIC_IP ]] && return 0
+  PUBLIC_IP=$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || wget -4qO- --timeout=8 https://api.ipify.org 2>/dev/null || true)
+  [[ $PUBLIC_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || PUBLIC_IP=""
+}
+list_ips() { # prints "IP|description", public IP first. Docker/Wings virtual networks are left out.
+  local nics; nics=$(ip -4 -o addr show scope global 2>/dev/null \
+    | awk '$2 !~ /^(lo$|docker|br-|veth|virbr|pterodactyl|pelican)/ { split($4, a, "/"); print a[1] " " $2 }') || true
+  if [[ -n $PUBLIC_IP ]] && ! grep -q "^${PUBLIC_IP//./\\.} " <<<"$nics"; then
+    echo "${PUBLIC_IP}|public IP (NAT/floating, not on a network card)"
+  fi
+  local a dev kind
+  while read -r a dev; do
+    [[ -n $a ]] || continue
+    kind="public"; [[ $a =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]] && kind="private"
+    [[ $a == "$PUBLIC_IP" ]] && echo "0 ${a}|${kind} IP on ${dev}" || echo "1 ${a}|${kind} IP on ${dev}"
+  done <<<"$nics" | sort -s -k1,1n | cut -d' ' -f2-
+}
+choose_ip() { # sets SERVER_IP from --ip or from a numbered list of the addresses of this VPS
+  detect_public_ip
+  if [[ -n $OPT_IP ]]; then
+    [[ $OPT_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "--ip must be an IPv4 address."
+    SERVER_IP=$OPT_IP; return 0
+  fi
+  local ips=() line i n
+  while IFS= read -r line; do [[ -n $line ]] && ips+=("$line"); done < <(list_ips)
+  if (( ! ${#ips[@]} )); then get_ip; return 0; fi
+  if (( YES )) || [[ ! -r /dev/tty ]]; then SERVER_IP=${ips[0]%%|*}; return 0; fi
+  echo "Which IP address should the panels use?" >/dev/tty
+  for i in "${!ips[@]}"; do printf '  %d) %-15s  %s\n' "$((i+1))" "${ips[i]%%|*}" "${ips[i]#*|}" >/dev/tty; done
+  ask n "Your choice" "1"
+  [[ $n =~ ^[1-9][0-9]*$ ]] && (( n <= ${#ips[@]} )) || die "Invalid choice: $n"
+  SERVER_IP=${ips[n-1]%%|*}
+}
+
+# ---------- ports ----------
+port_sfx() { [[ $1 == 80 ]] || printf ':%s' "$1"; } # URL suffix
+port_busy() { # port_busy PORT [PROCESS_THAT_MAY_HOLD_IT]
+  local out; out=$(ss -ltnHp "sport = :$1" 2>/dev/null) || return 1
+  [[ -n ${2:-} ]] && out=$(grep -v "\"$2\"" <<<"$out" || true)
+  [[ -n $out ]]
+}
+ip_site_exists() { # ip_site_exists PORT -> an earlier install already answers on the bare IP at this port
+  case $(ws) in
+    apache) local f; for f in /etc/apache2/sites-available/mcdevs-*.conf; do
+              [[ -f $f ]] && grep -q "<VirtualHost \*:$1>" "$f" && ! grep -q '^ *ServerName ' "$f" && return 0; done; return 1 ;;
+    caddy)  grep -qs "^:$1 {" /etc/caddy/conf.d/mcdevs-*.caddy ;;
+    *)      grep -qsE "listen $1 default_server;" /etc/nginx/conf.d/mcdevs-*.conf ;;
+  esac
+}
+port_problem() { # port_problem PORT KIND(own|web-ip|web-domain) -> prints why the port cannot be used, nothing if it can
+  local p=$1 kind=$2
+  if ! [[ $p =~ ^[1-9][0-9]{0,4}$ ]] || (( p > 65535 )); then echo "not a port number (1-65535)"; return 0; fi
+  if [[ $p == "$(ssh_port)" ]]; then echo "used by SSH"; return 0; fi
+  if [[ $p == 3306 || $p == 6379 ]]; then echo "used by the database / Redis"; return 0; fi
+  if [[ $kind == own ]]; then
+    if [[ $p == 443 && -n ${CLAIM[443]:-} ]]; then echo "443 is used by the web server (HTTPS)"
+    elif [[ -n ${CLAIM[$p]:-} ]]; then echo "already chosen for another service"
+    elif port_busy "$p"; then echo "already in use on this server"; fi
+  else
+    if [[ $p == 443 ]]; then echo "443 is kept for HTTPS"
+    elif [[ ${CLAIM[$p]:-} == own ]]; then echo "already chosen for another service"
+    elif [[ $kind == web-ip && ${CLAIM[$p]:-} == web-ip ]]; then echo "another panel already uses the bare IP on this port"
+    elif [[ $kind == web-ip ]] && ip_site_exists "$p"; then echo "an installed panel already uses the bare IP on this port"
+    elif port_busy "$p" "$(web_svc)"; then echo "already in use on this server"; fi
+  fi
+  return 0
+}
+claim_port() { # claim_port PORT KIND LABEL -> for ports that are not asked (fixed or given by flag)
+  local why; why=$(port_problem "$1" "$2")
+  [[ -z $why ]] || die "Port $1 for $3: ${why}."
+  [[ ${CLAIM[$1]:-} == web-ip ]] || CLAIM[$1]=$2
+}
+ask_port() { # ask_port VAR "label" DEFAULT KIND  -> VAR may already hold a value from a flag
+  local -n _port_r=$1
+  local _port_a=$_port_r _port_why
+  while true; do
+    [[ -n $_port_a ]] || ask _port_a "Port for $2" "$3"
+    _port_why=$(port_problem "$_port_a" "$4")
+    [[ -z $_port_why ]] && break
+    if [[ -n $_port_r ]] || (( YES )) || [[ ! -r /dev/tty ]]; then die "Port $_port_a for $2: ${_port_why}."; fi
+    warn "Port $_port_a: ${_port_why}. Pick another one."; _port_a=""
+  done
+  _port_r=$_port_a
+  [[ ${CLAIM[$_port_a]:-} == web-ip ]] || CLAIM[$_port_a]=$4
+}
+collect_ports() {
+  local p def kind v first=1
+  for p in "${!PORT[@]}"; do
+    case $p in __first|pterodactyl|pelican|pufferpanel|crafty) ;; *) die "--port-$p is not a web panel. For Wings use --wings-port / --sftp-port." ;; esac
+  done
+  # a web server takes 443 as well (Apache even without SSL)
+  if is_web_panel || [[ -n ${DOMAIN[pufferpanel]:-}${DOMAIN[crafty]:-}${DOMAIN[amp]:-} ]]; then CLAIM[443]=web; fi
+  # ports nobody is asked about
+  has amp && claim_port 8080 own "AMP (set by its own installer)"
+  if has pufferpanel; then
+    claim_port 5657 own "PufferPanel SFTP"
+    [[ -n ${DOMAIN[pufferpanel]:-} ]] && claim_port 8080 own "PufferPanel (internal, behind the web server)"
+  fi
+  if has crafty && [[ -n ${DOMAIN[crafty]:-} ]]; then claim_port 8443 own "Crafty (internal, behind the web server)"; fi
+  for p in pterodactyl pelican pufferpanel crafty; do
+    has "$p" || continue
+    v=${PORT[$p]:-}
+    if [[ -z $v && $first == 1 ]]; then v=${PORT[__first]:-}; fi
+    first=0
+    if [[ -n ${DOMAIN[$p]:-} ]]; then
+      kind=web-domain; def=80
+      if [[ $OPT_SSL == 1 ]]; then   # Let's Encrypt checks the domain on port 80
+        [[ -z $v || $v == 80 ]] || die "SSL for $p needs ports 80/443. Use --no-ssl or leave out the port."
+        v=80
+      fi
+    else
+      case $p in
+        crafty)      kind=own; def=8443 ;;
+        pufferpanel) kind=own; def=8080 ;;
+        *)           kind=web-ip; def=80 ;;
+      esac
+    fi
+    ask_port v "$p (web)" "$def" "$kind"
+    PORT[$p]=$v
+  done
+  if has wings || has pelican-wings; then
+    ask_port WINGS_PORT "the Wings API (Daemon Port)" 8080 own
+    ask_port SFTP_PORT "Wings SFTP" 2022 own
+  fi
+}
+
 collect_answers() {
   local p first_done=0 d
+  choose_ip
   # domain per web-ish panel
   for p in pterodactyl pelican pufferpanel crafty amp; do
     has "$p" || continue
@@ -251,16 +410,17 @@ collect_answers() {
     [[ $WEBSERVER == nginx || $FAMILY == debian ]] || die "Apache and Caddy are only supported on Ubuntu/Debian here. Use nginx on Rocky/AlmaLinux."
     want OPT_SSL "Get free SSL (Let's Encrypt) for the domain? needs a domain pointed here" "$any_domain"
   else OPT_SSL=0; fi
+  collect_ports
   want OPT_FW      "Set up the firewall"                                   y
   want OPT_F2B     "Install Fail2ban (blocks SSH brute force)"             y
   if has wings || has pelican-wings; then OPT_DOCKER=1; else want OPT_DOCKER "Install Docker (for Minecraft/other game containers)" n; fi
-  if [[ $OPT_JAVA == __ask__ ]]; then ask OPT_JAVA "Java versions to install (8 17 21, empty = none)" "17 21"; OPT_JAVA=${OPT_JAVA//,/ }; [[ $OPT_JAVA == none ]] && OPT_JAVA=""; fi
+  if [[ $OPT_JAVA == __ask__ ]]; then ask OPT_JAVA "Java versions to install (8 17 21 25, empty = none)" "21 25"; OPT_JAVA=${OPT_JAVA//,/ }; [[ $OPT_JAVA == none ]] && OPT_JAVA=""; fi
   if [[ $OPT_SWAP == __ask__ ]]; then ask OPT_SWAP "Swap file size in GB (0 = none)" "2"; fi
   want OPT_BACKUP  "Daily automatic backups (databases + configs)"         y
   if [[ $OPT_FW == 1 && -z $GAME_PORTS ]]; then ask GAME_PORTS "Game port range to open (tcp+udp)" "25565-25665"; fi
   GAME_PORTS=${GAME_PORTS:-25565-25665}
   [[ $OPT_SWAP =~ ^[0-9]+$ ]] || die "--swap must be a number of GB."
-  local j; for j in $OPT_JAVA; do [[ $j =~ ^(8|17|21)$ ]] || die "Unsupported Java version: $j (use 8, 17, 21)"; done
+  local j; for j in $OPT_JAVA; do [[ $j =~ ^(8|17|21|25)$ ]] || die "Unsupported Java version: $j (use 8, 17, 21, 25)"; done
   TZ_NAME=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC); TZ_NAME=${TZ_NAME:-UTC}
 }
 
@@ -283,7 +443,10 @@ confirm_plan() {
   echo "${CW}Plan${C0}"
   echo "  OS:         $OSID $OSVER ($ARCH)"
   echo "  Panels:     $(panel_summary)"
+  echo "  Server IP:  $SERVER_IP"
   local p; for p in "${!DOMAIN[@]}"; do [[ $p == __first ]] || echo "  Domain $p: ${DOMAIN[$p]:-<server IP>}"; done
+  for p in $PANELS; do if [[ -n ${PORT[$p]:-} ]]; then echo "  Port $p: ${PORT[$p]}"; fi; done
+  if has wings || has pelican-wings; then echo "  Wings API port: $WINGS_PORT | SFTP port: $SFTP_PORT"; fi
   echo "  SSL: $([[ $OPT_SSL == 1 ]] && echo yes || echo no) | Firewall: $([[ $OPT_FW == 1 ]] && echo yes || echo no) | Fail2ban: $([[ $OPT_F2B == 1 ]] && echo yes || echo no) | Docker: $([[ $OPT_DOCKER == 1 ]] && echo yes || echo no)"
   echo "  Java: ${OPT_JAVA:-none} | Swap: ${OPT_SWAP}G | Backups: $([[ $OPT_BACKUP == 1 ]] && echo yes || echo no)"
   [[ -z $MASTER_USER ]] || echo "  Master admin: ${MASTER_USER}${MASTER_FIRST:+ ($MASTER_FIRST $MASTER_LAST)} <${ADMIN_EMAIL}>"
@@ -294,7 +457,7 @@ confirm_plan() {
 
 # ---------- base system ----------
 SERVER_IP=""
-get_ip() { SERVER_IP=$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}'); }
+get_ip() { [[ -n $SERVER_IP ]] || SERVER_IP=$(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}'); }
 
 install_base() {
   info "Updating packages and installing base tools"
@@ -304,7 +467,9 @@ install_base() {
       || pkg_install curl wget tar unzip git ca-certificates gnupg openssl lsb-release cron
   else
     pkg_install epel-release
-    pkg_install curl wget tar unzip git ca-certificates gnupg2 openssl cronie policycoreutils-python-utils
+    # Rocky/Alma ship curl-minimal, which conflicts with the curl package: only install curl when there is none
+    command -v curl >/dev/null 2>&1 || pkg_install curl
+    pkg_install wget tar unzip git ca-certificates gnupg2 openssl cronie policycoreutils-python-utils
     svc_on crond
   fi
   get_ip
@@ -374,17 +539,17 @@ setup_firewall() {
   local sp; sp=$(ssh_port); local pr
   if [[ $FAMILY == debian ]]; then
     pkg_install ufw
-    ufw --force reset >/dev/null
+    (( HAD_PANELS )) || ufw --force reset >/dev/null   # a reset would close the ports of panels installed earlier
     ufw default deny incoming >/dev/null; ufw default allow outgoing >/dev/null
     ufw allow "${sp}/tcp" >/dev/null
     for pr in "${FW_PORTS[@]}"; do ufw allow "$pr" >/dev/null; done
-    ufw allow "${GAME_PORTS/-/:}/tcp" >/dev/null; ufw allow "${GAME_PORTS/-/:}/udp" >/dev/null
+    if [[ $GAME_PORTS != none ]]; then ufw allow "${GAME_PORTS/-/:}/tcp" >/dev/null; ufw allow "${GAME_PORTS/-/:}/udp" >/dev/null; fi
     ufw --force enable >/dev/null
   else
     pkg_install firewalld; svc_on firewalld
     firewall-cmd -q --permanent --add-port="${sp}/tcp"
     for pr in "${FW_PORTS[@]}"; do firewall-cmd -q --permanent --add-port="$pr"; done
-    firewall-cmd -q --permanent --add-port="${GAME_PORTS}/tcp"; firewall-cmd -q --permanent --add-port="${GAME_PORTS}/udp"
+    if [[ $GAME_PORTS != none ]]; then firewall-cmd -q --permanent --add-port="${GAME_PORTS}/tcp"; firewall-cmd -q --permanent --add-port="${GAME_PORTS}/udp"; fi
     firewall-cmd -q --reload
   fi
   ok "Firewall on (SSH ${sp}, ports: ${FW_PORTS[*]:-none}, game ${GAME_PORTS})"
@@ -479,13 +644,12 @@ SQL
   printf '%s' "$pass"
 }
 
-DEFAULT_TAKEN=0
 nginx_conf_path() { echo "/etc/nginx/conf.d/mcdevs-$1.conf"; }
 LISTEN_DIR=""
-take_listen() { # take_listen DOMAIN -> sets LISTEN_DIR
-  if [[ -n $1 ]]; then LISTEN_DIR="listen 80;"; return 0; fi
-  (( DEFAULT_TAKEN )) && die "Only one panel can use the bare server IP. Give the others a domain (--domain-NAME)."
-  DEFAULT_TAKEN=1; LISTEN_DIR="listen 80 default_server;"
+take_listen() { # take_listen DOMAIN PORT -> sets LISTEN_DIR
+  if [[ -n $1 ]]; then LISTEN_DIR="listen $2;"; return 0; fi
+  [[ -z ${DEFAULT_TAKEN[$2]:-} ]] || die "Only one panel can use the bare server IP on port $2. Give the others a domain or another port."
+  DEFAULT_TAKEN[$2]=1; LISTEN_DIR="listen $2 default_server;"
 }
 
 # Newest STABLE release tag of a GitHub repo (skips -beta/-rc). GitHub's "latest" badge is set by hand and can lag:
@@ -503,7 +667,7 @@ release_url() { # REPO ASSET [MAJOR] - download URL of the newest stable release
 ptero_major() { sed -n "s/.*'version' => '\([0-9]*\)\..*/\1/p" "$1/config/app.php" 2>/dev/null | head -1; }
 
 nginx_vhost_php() { # NAME ROOT DOMAIN
-  local name=$1 root=$2 dom=$3 lis; take_listen "$dom"; lis=$LISTEN_DIR
+  local name=$1 root=$2 dom=$3 lis; take_listen "$dom" "${PORT[$1]:-80}"; lis=$LISTEN_DIR
   cat > "$(nginx_conf_path "$name")" <<'EOF'
 # Managed by Minecraft Devs panel installer
 server {
@@ -546,11 +710,12 @@ EOF
 }
 
 nginx_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
-  local name=$1 dom=$2 up=$3 extra=${4:-}
+  local name=$1 dom=$2 up=$3 extra=${4:-} port=${PORT[$1]:-80} host='$host'
+  [[ $port == 80 ]] || host='$http_host'   # keep the port in the Host header
   cat > "$(nginx_conf_path "$name")" <<'EOF'
 # Managed by Minecraft Devs panel installer
 server {
-    listen 80;
+    listen @@PORT@@;
     server_name @@SERVER_NAME@@;
     client_max_body_size 1024m;
     location / {
@@ -558,7 +723,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host @@HOST@@;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -567,7 +732,7 @@ server {
     }
 }
 EOF
-  sed -i "s|@@SERVER_NAME@@|${dom}|; s|@@UPSTREAM@@|${up}|; s|@@EXTRA@@|${extra}|" "$(nginx_conf_path "$name")"
+  sed -i "s|@@PORT@@|${port}|; s|@@HOST@@|${host}|; s|@@SERVER_NAME@@|${dom}|; s|@@UPSTREAM@@|${up}|; s|@@EXTRA@@|${extra}|" "$(nginx_conf_path "$name")"
   nginx -t >/dev/null 2>&1 || { nginx -t; die "Nginx config test failed for $name"; }
   systemctl reload nginx
 }
@@ -657,8 +822,15 @@ fill() { # fill TEMPLATE KEY VALUE [KEY VALUE ...]
   printf '%s\n' "$t"
 }
 
+apache_listen() { # Apache only listens on 80/443 by itself; one shared file per extra port
+  [[ $1 == 80 ]] && return 0
+  echo "Listen $1" > "/etc/apache2/conf-available/mcdevs-listen-$1.conf"
+  a2enconf "mcdevs-listen-$1" >/dev/null
+}
+
 apache_vhost_php() { # NAME ROOT DOMAIN
-  local name=$1 root=$2 dom=$3 assets="" sn=""; take_listen "$dom"
+  local name=$1 root=$2 dom=$3 assets="" sn="" port=${PORT[$1]:-80}; take_listen "$dom" "$port"
+  apache_listen "$port"
   [[ -n $dom ]] && sn="ServerName $dom"
   if [[ $name == pterodactyl ]]; then assets=$(cat <<'EOF'
     <Directory "@@ROOT@@/public/assets">
@@ -674,7 +846,7 @@ EOF
 ); fi
   local tpl; tpl=$(cat <<'EOF'
 # Managed by Minecraft Devs panel installer
-<VirtualHost *:80>
+<VirtualHost *:@@PORT@@>
     @@SERVERNAME@@
     DocumentRoot "@@ROOT@@/public"
     DirectoryIndex index.php
@@ -693,18 +865,19 @@ EOF
 </VirtualHost>
 EOF
 )
-  fill "$tpl" ASSETS "$(fill "$assets" ROOT "$root")" SERVERNAME "$sn" ROOT "$root" NAME "$name" FPM_SOCK "$FPM_SOCK" > "$(web_conf_path "$name")"
+  fill "$tpl" PORT "$port" ASSETS "$(fill "$assets" ROOT "$root")" SERVERNAME "$sn" ROOT "$root" NAME "$name" FPM_SOCK "$FPM_SOCK" > "$(web_conf_path "$name")"
   a2ensite "mcdevs-$name" >/dev/null
   web_apply "$name"
 }
 
 apache_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
-  local name=$1 dom=$2 up=$3 extra=${4:-} ssl="" ws_up
+  local name=$1 dom=$2 up=$3 extra=${4:-} ssl="" ws_up port=${PORT[$1]:-80}
+  apache_listen "$port"
   [[ $up == https://* ]] && ssl=$'SSLProxyEngine On\n    SSLProxyVerify none\n    SSLProxyCheckPeerCN off\n    SSLProxyCheckPeerName off'
   ws_up=${up/#https:/wss:}; ws_up=${ws_up/#http:/ws:}
   local tpl; tpl=$(cat <<'EOF'
 # Managed by Minecraft Devs panel installer
-<VirtualHost *:80>
+<VirtualHost *:@@PORT@@>
     ServerName @@SERVERNAME@@
     ProxyPreserveHost On
     ProxyRequests Off
@@ -722,19 +895,19 @@ apache_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
 </VirtualHost>
 EOF
 )
-  fill "$tpl" SERVERNAME "$dom" SSLPROXY "$ssl" WSUP "$ws_up" UPSTREAM "$up" > "$(web_conf_path "$name")"
+  fill "$tpl" PORT "$port" SERVERNAME "$dom" SSLPROXY "$ssl" WSUP "$ws_up" UPSTREAM "$up" > "$(web_conf_path "$name")"
   a2ensite "mcdevs-$name" >/dev/null
   web_apply "$name"
 }
 
-caddy_addr() { # DOMAIN -> the Caddy site address. A bare domain makes Caddy get a certificate by itself, so only use it when SSL was asked for and DNS already points here.
-  if [[ -z $1 ]]; then echo ":80"
-  elif [[ $OPT_SSL == 1 ]] && dns_ok "$1"; then echo "$1"
-  else echo "http://$1"; fi
+caddy_addr() { # DOMAIN PORT -> the Caddy site address. A bare domain makes Caddy get a certificate by itself, so only use it when SSL was asked for and DNS already points here.
+  if [[ -z $1 ]]; then echo ":$2"
+  elif [[ $OPT_SSL == 1 && $2 == 80 ]] && dns_ok "$1"; then echo "$1"
+  else echo "http://$1$(port_sfx "$2")"; fi
 }
 
 caddy_vhost_php() { # NAME ROOT DOMAIN
-  local name=$1 root=$2 dom=$3 assets="" match=""; take_listen "$dom"
+  local name=$1 root=$2 dom=$3 assets="" match="" port=${PORT[$1]:-80}; take_listen "$dom" "$port"
   if [[ $name == pterodactyl ]]; then
     assets=$'    @assets-dotfiles path_regexp ^/assets/(.*/)?\\.\n    respond @assets-dotfiles 403\n    @php not path /assets/*'; match="@php "
   fi
@@ -760,7 +933,7 @@ caddy_vhost_php() { # NAME ROOT DOMAIN
 }
 EOF
 )
-  fill "$tpl" ADDR "$(caddy_addr "$dom")" ROOT "$root" ASSETS "$assets" MATCH "$match" FPM_SOCK "$FPM_SOCK" > "$(web_conf_path "$name")"
+  fill "$tpl" ADDR "$(caddy_addr "$dom" "$port")" ROOT "$root" ASSETS "$assets" MATCH "$match" FPM_SOCK "$FPM_SOCK" > "$(web_conf_path "$name")"
   web_apply "$name"
 }
 
@@ -780,22 +953,33 @@ caddy_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
 }
 EOF
 )
-  fill "$tpl" ADDR "$(caddy_addr "$dom")" UPSTREAM "$up" TRANSPORT "$tr" > "$(web_conf_path "$name")"
+  fill "$tpl" ADDR "$(caddy_addr "$dom" "${PORT[$name]:-80}")" UPSTREAM "$up" TRANSPORT "$tr" > "$(web_conf_path "$name")"
   web_apply "$name"
+}
+
+selinux_port() { # Rocky/Alma: the web server may only listen on ports labelled http_port_t
+  [[ $FAMILY == rhel && $1 != 80 && $(getenforce 2>/dev/null || echo Disabled) == Enforcing ]] || return 0
+  semanage port -a -t http_port_t -p tcp "$1" 2>/dev/null || semanage port -m -t http_port_t -p tcp "$1" \
+    || warn "SELinux: could not allow port $1 for the web server."
+}
+fw_web() { # open the web port(s) of a panel
+  if [[ ${PORT[$1]:-80} == 80 ]]; then fw_add 80/tcp 443/tcp; else fw_add "${PORT[$1]}/tcp"; fi
 }
 
 web_vhost_php() { # NAME ROOT DOMAIN
   install_webserver
+  selinux_port "${PORT[$1]:-80}"
   case $(ws) in apache) apache_vhost_php "$@" ;; caddy) caddy_vhost_php "$@" ;; *) nginx_vhost_php "$@" ;; esac
 }
 web_vhost_proxy() { # NAME DOMAIN UPSTREAM [extra]
   install_webserver
+  selinux_port "${PORT[$1]:-80}"
   case $(ws) in apache) apache_vhost_proxy "$@" ;; caddy) caddy_vhost_proxy "$@" ;; *) nginx_vhost_proxy "$@" ;; esac
 }
 
 dns_ok() { # dns_ok DOMAIN
   local ip; ip=$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}')
-  [[ -n $ip && $ip == "$SERVER_IP" ]]
+  [[ -n $ip && ( $ip == "$SERVER_IP" || $ip == "$PUBLIC_IP" ) ]]
 }
 
 CERTBOT_READY=0
@@ -808,8 +992,9 @@ ensure_certbot() {
 
 setup_ssl() { # setup_ssl NAME DOMAIN -> sets URL[NAME]
   local name=$1 dom=$2
-  if [[ -z $dom ]]; then URL[$name]="http://${SERVER_IP}"; return 0; fi
-  URL[$name]="http://${dom}"
+  local sfx; sfx=$(port_sfx "${PORT[$name]:-80}")
+  if [[ -z $dom ]]; then URL[$name]="http://${SERVER_IP}${sfx}"; return 0; fi
+  URL[$name]="http://${dom}${sfx}"
   [[ $OPT_SSL == 1 ]] || return 0
   if ! dns_ok "$dom"; then
     warn "$dom does not point to this server (${SERVER_IP}) yet. Skipping SSL for it."
@@ -899,7 +1084,7 @@ install_pterodactyl() {
   php_dir_perms "$dir"
   php_cron_and_queue pterodactyl "$dir" pteroq
   cred "== Pterodactyl Panel =="; cred "URL: ${URL[pterodactyl]}"; cred "Master admin: ${MASTER_USER} (${MASTER_FIRST} ${MASTER_LAST}, ${ADMIN_EMAIL})  password: $( ((MASTER_GENERATED)) && echo "$adminpass" || echo "the one you typed" )"; cred "DB: panel / pterodactyl / ${dbpass}"
-  fw_add 80/tcp 443/tcp
+  fw_web pterodactyl
   ok "Pterodactyl Panel ready: ${URL[pterodactyl]}"
 }
 
@@ -920,7 +1105,7 @@ install_pelican() {
   php_dir_perms "$dir"
   php_cron_and_queue pelican "$dir"
   cred "== Pelican Panel =="; cred "Finish setup in the browser: ${URL[pelican]}/installer  (the installer creates the master admin; use email ${ADMIN_EMAIL}). Add more users later with: mcdevs-panel user add pelican";cred "DB (choose MariaDB/MySQL in the installer): host 127.0.0.1 port 3306 db pelican user pelican pass ${dbpass}"
-  fw_add 80/tcp 443/tcp
+  fw_web pelican
   ok "Pelican files ready. Open ${URL[pelican]}/installer to finish (create the admin there)."
 }
 
@@ -954,12 +1139,41 @@ RestartSec=5s
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload; systemctl enable wings >/dev/null 2>&1
-  fw_add 8080/tcp 2022/tcp
-  cred "== ${name} =="; cred "Not started yet: create a Node in the panel, then run the auto-deploy command it shows, or paste config.yml into ${confdir}/config.yml, then: systemctl start wings"
+  fw_add "${WINGS_PORT}/tcp" "${SFTP_PORT}/tcp"
+  cred "== ${name} =="; cred "In the panel's node settings use: FQDN = ${SERVER_IP} (or a domain pointed at it), Daemon Port = ${WINGS_PORT}, SFTP Port = ${SFTP_PORT}"
+  cred "Not started yet: create a Node in the panel, then run the auto-deploy command it shows, or paste config.yml into ${confdir}/config.yml, then: systemctl start wings"
   ok "${name} installed. Create the node in the panel, add config.yml, then: systemctl start wings"
 }
 install_wings()        { install_wings_generic "Pterodactyl Wings" /etc/pterodactyl pterodactyl/wings; }
 install_pelican_wings(){ install_wings_generic "Pelican Wings" /etc/pelican pelican-dev/wings; }
+
+crafty_set_port() { # HOME PYTHON PORT  (Crafty writes config.json on its first start)
+  local f="$1/crafty-4/app/config/config.json" t=0
+  while [[ ! -s $f && $t -lt 90 ]]; do sleep 2; t=$((t+2)); done
+  local old
+  old=$(sed -n 's/.*"https_port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$f" 2>/dev/null)
+  # restart only after Crafty finished starting (database and first login come before the web server)
+  while ! port_busy "${old:-8443}" && ((t < 240)); do sleep 2; t=$((t+2)); done
+  if runuser -u crafty -- "$2" -c 'import json,sys
+f,p=sys.argv[1],int(sys.argv[2])
+d=json.load(open(f)); old=":%s"%d.get("https_port",8443); d["https_port"]=p
+if d.get("base_url","").endswith(old): d["base_url"]=d["base_url"][:-len(old)]+":%d"%p
+json.dump(d,open(f,"w"),indent=2)' "$f" "$3"; then systemctl restart crafty
+  else die "Could not set Crafty's port: change https_port in $f, then: systemctl restart crafty"; fi
+}
+pufferpanel_set_port() { # PORT
+  local f=/etc/pufferpanel/config.json
+  command -v python3 >/dev/null 2>&1 || pkg_install python3
+  python3 -c 'import json,sys
+f,p=sys.argv[1],sys.argv[2]
+d=json.load(open(f))
+d.setdefault("web",{})["host"]="0.0.0.0:"+p
+u="http://localhost:"+p
+d.setdefault("panel",{}).setdefault("settings",{})["masterUrl"]=u
+d.setdefault("daemon",{}).setdefault("auth",{})["url"]=u
+json.dump(d,open(f,"w"),indent=2)' "$f" "$1" && systemctl restart pufferpanel \
+    || die "Could not set PufferPanel's port: change web.host in $f, then: systemctl restart pufferpanel"
+}
 
 install_crafty() {
   local home=/var/opt/minecraft/crafty dom=${DOMAIN[crafty]:-} py=python3
@@ -992,11 +1206,13 @@ EOF
   cred "== Crafty Controller =="
   if [[ -n $dom ]]; then
     web_vhost_proxy crafty "$dom" "https://127.0.0.1:8443" "proxy_ssl_verify off;"; setup_ssl crafty "$dom"
-    fw_add 80/tcp 443/tcp
+    fw_web crafty
   else
-    URL[crafty]="https://${SERVER_IP}:8443"; fw_add 8443/tcp
+    local port=${PORT[crafty]:-8443}
+    [[ $port == 8443 ]] || crafty_set_port "$home" "$py" "$port"
+    URL[crafty]="https://${SERVER_IP}:${port}"; fw_add "${port}/tcp"
   fi
-  cred "URL: ${URL[crafty]}  (self-signed certificate warning is normal on port 8443)"
+  cred "URL: ${URL[crafty]}  (without a domain the self-signed certificate warning is normal)"
   cred "First login: see ${f} (change the password right away)"
   ok "Crafty Controller ready: ${URL[crafty]}"
 }
@@ -1010,14 +1226,15 @@ install_pufferpanel() {
   fi
   pkg_install pufferpanel
   svc_on pufferpanel
+  if [[ -z $dom && ${PORT[pufferpanel]:-8080} != 8080 ]]; then pufferpanel_set_port "${PORT[pufferpanel]}"; fi
   pass=$MASTER_PASS
   pufferpanel user add --email "$ADMIN_EMAIL" --name "$MASTER_USER" --password "$pass" --admin >/dev/null 2>&1 \
     || warn "Could not create the master user automatically. Run: pufferpanel user add (it asks for the details)"
   cred "== PufferPanel =="
   if [[ -n $dom ]]; then
-    web_vhost_proxy pufferpanel "$dom" "http://127.0.0.1:8080"; setup_ssl pufferpanel "$dom"; fw_add 80/tcp 443/tcp 5657/tcp
+    web_vhost_proxy pufferpanel "$dom" "http://127.0.0.1:8080"; setup_ssl pufferpanel "$dom"; fw_web pufferpanel; fw_add 5657/tcp
   else
-    URL[pufferpanel]="http://${SERVER_IP}:8080"; fw_add 8080/tcp 5657/tcp
+    URL[pufferpanel]="http://${SERVER_IP}:${PORT[pufferpanel]:-8080}"; fw_add "${PORT[pufferpanel]:-8080}/tcp" 5657/tcp
   fi
   cred "URL: ${URL[pufferpanel]}"; cred "Master admin: ${MASTER_USER} (${ADMIN_EMAIL})  password: $( ((MASTER_GENERATED)) && echo "$pass" || echo "the one you typed" )"
   ok "PufferPanel ready: ${URL[pufferpanel]}"
@@ -1041,7 +1258,8 @@ install_backup_job() {
   [[ $OPT_BACKUP == 1 ]] || return 0
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
   echo "30 3 * * * root ${SELF_PATH} backup >> /var/log/mcdevs-panel-backup.log 2>&1" > /etc/cron.d/mcdevs-backup
-  ok "Daily backup at 03:30 -> ${BACKUP_DIR} (7 days kept)"
+  echo "0 4 * * * root ${SELF_PATH} games-backup >> /var/log/mcdevs-panel-backup.log 2>&1" >> /etc/cron.d/mcdevs-backup
+  ok "Daily backups -> ${BACKUP_DIR}: panel databases 03:30, game worlds 04:00 (7 kept)"
 }
 
 # Runs in a subshell so the restrictive umask never leaks into the rest of the installer.
@@ -1275,7 +1493,8 @@ svc_state() { # coloured: green = active, red = anything else (inactive, failed,
 show_status() {
   detect_installed
   echo; echo "${CW}Installed on this server${C0}"
-  if (( ! ${#INSTALLED[@]} )); then echo "  nothing detected (no panel from this installer)"; return 0; fi
+  local g; for g in $(game_names); do printf '  %-14s %s\n' "$g" "game:$(svc_state "mcdevs-$g")"; done
+  if (( ! ${#INSTALLED[@]} )); then [[ -n $(game_names) ]] || echo "  nothing detected (nothing from this installer)"; return 0; fi
   local p st
   for p in "${INSTALLED[@]}"; do
     case $p in
@@ -1429,11 +1648,15 @@ rm_unit() { # rm_unit SERVICE  -> stop, disable and delete its systemd unit
   rm -f "/etc/systemd/system/$1.service"; systemctl daemon-reload
 }
 rm_vhost() { # rm_vhost NAME -> removes the web server site, only reloads if the remaining config is still valid
-  local f; f=$(web_conf_path "$1")
+  local f port=""; f=$(web_conf_path "$1")
   [[ -f $f ]] || return 0
+  [[ $(ws) == apache ]] && port=$(sed -n 's/^<VirtualHost \*:\([0-9]*\)>.*/\1/p' "$f" | head -1)
   if [[ $(ws) == apache ]]; then   # also drops the HTTPS twin that certbot adds (mcdevs-NAME-le-ssl)
     a2dissite "mcdevs-$1" "mcdevs-$1-le-ssl" >/dev/null 2>&1 || true
     rm -f "$f" "/etc/apache2/sites-available/mcdevs-$1-le-ssl.conf"
+    if [[ -n $port && $port != 80 ]] && ! grep -qs "<VirtualHost \*:$port>" /etc/apache2/sites-available/mcdevs-*.conf; then
+      a2disconf "mcdevs-listen-$port" >/dev/null 2>&1 || true; rm -f "/etc/apache2/conf-available/mcdevs-listen-$port.conf"
+    fi
   else rm -f "$f"; fi
   if web_test; then systemctl reload "$(web_svc)" >/dev/null 2>&1 || true; else warn "$(web_svc) config test failed after removing $1: check it manually."; fi
 }
@@ -1502,6 +1725,26 @@ do_uninstall() { # mcdevs-panel uninstall <panel>
   return 0
 }
 
+do_uninstall_script() { # mcdevs-panel uninstall script -> removes this tool only, never the panels
+  local a purge=0
+  detect_installed
+  warn "This removes the ${BRAND} installer: the mcdevs-panel command, its daily backup job and its logs."
+  if (( ${#INSTALLED[@]} )); then
+    echo "  These stay installed and running: ${INSTALLED[*]}  (to remove one, use 'uninstall <panel>' first)"
+    echo "  Daily automatic backups will stop."
+  fi
+  [[ -z $(game_names) ]] || echo "  Game servers stay installed and running: $(game_names | tr '\n' ' ')(their backups stop too)"
+  ask a "Type uninstall to confirm" ""
+  [[ $a == uninstall ]] || die "Cancelled (nothing was removed)."
+  ask a "To also DELETE all backups and the saved logins ($BACKUP_DIR, $CRED) type DELETE DATA, otherwise press Enter" ""
+  [[ $a == "DELETE DATA" ]] && purge=1
+  rm -f "$SELF_PATH" /etc/cron.d/mcdevs-backup "$LOG" /var/log/mcdevs-panel-backup.log
+  rm -rf /var/cache/mcdevs-composer
+  if (( purge )); then rm -rf "${BACKUP_DIR:?}"; rm -f "$CRED"; ok "Backups and saved logins deleted."
+  else echo "  Kept: $BACKUP_DIR and $CRED"; fi
+  ok "Installer removed. SSL renewal and the panels' own services were left alone."
+}
+
 # Pelican's own plugin system (pelican.dev/docs/panel/advanced/plugins). The docs call it "still in development".
 # Pterodactyl has no official plugins (its themes/addons come from the third-party Blueprint framework), so it is not offered here.
 do_plugin() { # mcdevs-panel plugin list|install|update|disable|uninstall [id]
@@ -1535,11 +1778,13 @@ ${CW}What do you want to do?${C0}
   5) Turn off a user's 2FA
   6) List users
   7) Update a panel / Wings
-  8) Back up now
+  8) Back up now (panel databases + game worlds)
+  g) Game servers (start, stop, logs, backup, restore)
   9) Install another panel
   p) Pelican plugins
   m) Migrate Pterodactyl 1.x to 2.x
   u) Uninstall a panel
+  x) Uninstall this script (mcdevs-panel)
   0) Quit
 EOF
     ask c "Choice" "0"
@@ -1552,11 +1797,16 @@ EOF
       5) SUBARG=2fa; ( do_user ) || true ;;
       6) SUBARG=list; ( do_user ) || true ;;
       7) ask SUBARG "Update which? (${INSTALLED[*]} all)" "all"; ( do_update ) || true ;;
-      8) ( do_backup ) || true ;;
+      8) ( do_backup ) || true; ( games_backup all ) || true ;;
+      g|G) ask SUBARG "Action (list start stop restart logs console update backup restore addmod)" "list"
+           [[ $SUBARG == list ]] || ask SUBARG2 "Server name" "$(game_names | head -1)"
+           case $SUBARG in console|restore|addmod) ask SUBARG3 "Command / backup file / jar link" "" ;; esac
+           ( do_game ) || true ;;
       9) return 1 ;;
       p|P) ask SUBARG "Action (list install update disable uninstall)" "list"; ( do_plugin ) || true ;;
       m|M) ( do_migrate_v2 ) || true ;;
-      u|U) ( do_uninstall ) || true ;;
+      u|U) SUBARG=""; ( do_uninstall ) || true ;;
+      x|X) ( do_uninstall_script ) && return 0 ;;
       *) return 0 ;;
     esac
     (( YES )) && return 0
@@ -1585,7 +1835,7 @@ summary() {
     case $p in
       pterodactyl) echo "Pterodactyl Panel : ${URL[pterodactyl]}" ;;
       pelican)     echo "Pelican Panel     : ${URL[pelican]}/installer  (finish setup here)" ;;
-      wings|pelican-wings) echo "Wings             : installed, start it after adding config.yml" ;;
+      wings|pelican-wings) echo "Wings             : installed. Node settings: ${SERVER_IP}, Daemon Port ${WINGS_PORT}, SFTP Port ${SFTP_PORT}; start it after adding config.yml" ;;
       crafty)      echo "Crafty Controller : ${URL[crafty]}" ;;
       pufferpanel) echo "PufferPanel       : ${URL[pufferpanel]}" ;;
       amp)         echo "AMP               : see AMP installer output" ;;
@@ -1598,6 +1848,591 @@ summary() {
   return 0
 }
 
+# ---------- VPS packages + game servers ----------
+# quick  = one game server, firewall, open ports, SSH security
+# secure = quick + restart on crash/reboot, scheduled backups, basic config
+# panel  = Pterodactyl + Wings + SSL, node set up, handover guide
+PACKAGE=""; GAME=""; GNAME=""; GVER=""; GRAM=""; EULA=0; GSLT=${MCDEVS_GSLT:-}; FIVEM_KEY=${MCDEVS_FIVEM_KEY:-}
+GPASS=${MCDEVS_SERVER_PASS:-}; MODS=""; SSH_KEYS_ONLY=""
+GAME_USER=mcgame
+GAME_ROOT=/opt/mcdevs/servers
+GAME_CONF=/etc/mcdevs/games
+GAME_BACKUPS="$BACKUP_DIR/games"
+STEAMCMD_DIR=/opt/mcdevs/steamcmd
+HANDOVER=/root/mcdevs-handover.md
+UA="mcdevs-installer/$SCRIPT_VERSION"
+GAMES="paper folia purpur spigot bukkit fabric forge neoforge velocity bungeecord rust palworld fivem valheim cs2"
+
+is_mc()    { [[ " paper folia purpur spigot bukkit fabric forge neoforge velocity bungeecord " == *" $1 "* ]]; }
+is_proxy() { [[ $1 == velocity || $1 == bungeecord ]]; }
+is_steam() { [[ " rust palworld valheim cs2 " == *" $1 "* ]]; }
+game_names() { local f; for f in "$GAME_CONF"/*.conf; do [[ -f $f ]] && basename "$f" .conf; done; return 0; }
+dl() { curl -fsSL --retry 3 -A "$UA" "$@"; }
+jget() { dl "$1" | python3 -c "import json,sys;d=json.load(sys.stdin);print($2)"; }
+as_game() { ( cd "${GDIR:-/}" && runuser -u "$GAME_USER" -- setsid --wait env HOME=/opt/mcdevs/home "$@" ); }
+
+game_ports() { # GAME -> firewall ports it needs. RCON ports are never opened.
+  case $1 in
+    velocity)   echo "25565/tcp" ;;
+    bungeecord) echo "25577/tcp" ;;   # BungeeCord's own default
+    rust)       echo "28015/udp 28017/udp" ;;
+    palworld)   echo "8211/udp" ;;
+    valheim)    echo "2456/udp 2457/udp" ;;
+    cs2)        echo "27015/tcp 27015/udp" ;;
+    fivem)      echo "30120/tcp 30120/udp" ;;
+    *)          echo "25565/tcp" ;;
+  esac
+}
+game_ram_gb() { case $1 in palworld) echo 16 ;; rust) echo 12 ;; cs2|fivem|valheim) echo 4 ;; *) echo 2 ;; esac; }
+game_disk_gb() { case $1 in cs2) echo 65 ;; rust) echo 20 ;; palworld|fivem) echo 12 ;; valheim) echo 5 ;; spigot|bukkit) echo 4 ;; *) echo 3 ;; esac; }
+
+game_check() { # validate the choice BEFORE anything is installed
+  local n i; if [[ -z $GAME ]]; then
+    (( YES )) && die "--yes needs --game ($GAMES)."
+    [[ -r /dev/tty ]] || die "No terminal. Use --game."
+    echo "Which game server?" >/dev/tty; i=1; for n in $GAMES; do printf '  %2d) %s\n' "$i" "$n" >/dev/tty; i=$((i+1)); done
+    ask n "Your choice" "1"; [[ $n =~ ^[1-9][0-9]?$ ]] || die "Invalid choice: $n"; GAME=$(cut -d' ' -f"$n" <<<"$GAMES")
+  fi
+  [[ " $GAMES " == *" $GAME "* ]] || die "Unknown game: $GAME. Supported: $GAMES"
+  GNAME=${GNAME:-$GAME}
+  [[ $GNAME =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "--name: lowercase letters, digits, - and _ only (max 32)."
+  [[ ! -e $GAME_CONF/$GNAME.conf ]] || die "A server called '$GNAME' already exists. Pick another --name."
+  [[ -z $GVER || $GVER =~ ^[A-Za-z0-9._-]{1,32}$ ]] || die "Invalid --game-version."
+  if { is_steam "$GAME" || [[ $GAME == fivem ]]; } && [[ $ARCH != amd64 ]]; then die "$GAME only runs on x86_64 (this server is $ARCH)."; fi
+  # also compare with installed servers: one that is stopped or still booting is not listening yet
+  local p o; for o in $(game_names); do
+    for p in $(game_ports "$GAME"); do
+      [[ " $(game_ports "$(sed -n 's/^GAME=//p' "$GAME_CONF/$o.conf")") " != *" $p "* ]] || die "Server '$o' already uses port $p (one server per default port for now)."
+    done
+  done
+  for p in $(game_ports "$GAME"); do
+    ! port_busy "${p%/*}" || die "Port ${p%/*} is already in use. $GAME needs it (one server per default port for now)."
+  done
+  local free ram; free=$(df -BG --output=avail /opt 2>/dev/null | tail -1 | tr -dc '0-9')
+  [[ -z $free ]] || (( free >= $(game_disk_gb "$GAME") )) || die "$GAME needs about $(game_disk_gb "$GAME") GB free on /opt, only ${free} GB is free."
+  ram=$(awk '/^MemTotal/{printf "%d", ($2+524288)/1048576}' /proc/meminfo)
+  (( ram >= $(game_ram_gb "$GAME") )) || warn "This server has ${ram} GB RAM, $GAME wants about $(game_ram_gb "$GAME") GB. It may crash or lag."
+  if is_mc "$GAME" && ! is_proxy "$GAME"; then
+    if (( ! EULA )); then
+      (( YES )) && die "Minecraft needs --accept-eula (https://aka.ms/MinecraftEULA)."
+      local a; ask a "Do you accept the Minecraft EULA https://aka.ms/MinecraftEULA ? (y/n)" "n"; [[ $a =~ ^[Yy] ]] || die "The Minecraft EULA must be accepted."; EULA=1
+    fi
+  fi
+  if is_mc "$GAME" && [[ -z $GRAM ]]; then
+    local d=$(( ram > 3 ? ram - 2 : 1 )); (( d > 12 )) && d=12; is_proxy "$GAME" && d=1
+    ask GRAM "Memory for the server in GB" "$d"
+  fi
+  [[ -z $GRAM || $GRAM =~ ^[1-9][0-9]{0,2}$ ]] || die "--ram must be a whole number of GB."
+  if [[ $GAME == fivem && -z $FIVEM_KEY ]]; then ask FIVEM_KEY "FiveM licence key (keymaster.fivem.net)" ""; [[ -n $FIVEM_KEY ]] || die "FiveM needs a licence key (--fivem-key or MCDEVS_FIVEM_KEY)."; fi
+  [[ -z $FIVEM_KEY || $FIVEM_KEY =~ ^[A-Za-z0-9_]+$ ]] || die "The FiveM key has unexpected characters."
+  if [[ $GAME == cs2 && -z $GSLT ]]; then ask GSLT "Steam game server login token (steamcommunity.com/dev/managegameservers)" ""; [[ -n $GSLT ]] || die "A public CS2 server needs a token (--gslt or MCDEVS_GSLT)."; fi
+  [[ -z $GSLT || $GSLT =~ ^[A-Za-z0-9]+$ ]] || die "The Steam token has unexpected characters."
+  if [[ $GAME == valheim || $GAME == rust || $GAME == palworld ]]; then
+    [[ -n $GPASS ]] || { [[ $GAME == valheim ]] && ask_secret GPASS "Server password (min 5 characters)" || true; }
+    [[ -n $GPASS ]] || GPASS=$(rand_hex | cut -c1-16)   # valheim: join password; rust/palworld: admin password
+    [[ $GPASS =~ ^[A-Za-z0-9_.-]{5,64}$ ]] || die "Server password: 5-64 characters, letters, digits, . _ - only."
+  fi
+}
+
+install_game_java() { # MAJOR -> sets JAVA_BIN. Temurin first (it has Java 25, most distros do not)
+  local v=$1
+  if [[ $FAMILY == debian ]]; then
+    OPT_JAVA=$v; install_java
+  else
+    printf '[adoptium]\nname=Adoptium\nbaseurl=https://packages.adoptium.net/artifactory/rpm/rhel/$releasever/$basearch\nenabled=1\ngpgcheck=1\ngpgkey=https://packages.adoptium.net/artifactory/api/gpg/key/public\n' > /etc/yum.repos.d/adoptium.repo
+    pkg_install "temurin-${v}-jdk"
+  fi
+  JAVA_BIN=$(ls -d /usr/lib/jvm/*-"${v}"-*/bin/java /usr/lib/jvm/*temurin*"${v}"*/bin/java /usr/lib/jvm/*-"${v}".*/bin/java 2>/dev/null | head -1 || true)
+  [[ -x $JAVA_BIN ]] || die "Java $v was not installed. $GAME cannot run without it."
+}
+
+mc_java_for() { # MC_VERSION -> Java major that Mojang's manifest asks for
+  local u; u=$(dl https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c 'import json,sys
+for v in json.load(sys.stdin)["versions"]:
+    if v["id"]==sys.argv[1]: print(v["url"])' "$1")
+  [[ -n $u ]] || die "Minecraft version $1 does not exist."
+  jget "$u" 'd.get("javaVersion",{}).get("majorVersion",8)'
+}
+mc_latest() { jget https://piston-meta.mojang.com/mc/game/version_manifest_v2.json 'd["latest"]["release"]'; }
+
+fill_download() { # PROJECT VERSION(optional) -> downloads the newest stable build to server.jar, sets GVER
+  local out
+  out=$(python3 - "$1" "$GVER" "$UA" <<'PY'
+import json, sys, urllib.request
+proj, want, ua = sys.argv[1:]
+def get(u):
+    return json.load(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": ua}), timeout=60))
+base = "https://fill.papermc.io/v3/projects/" + proj
+versions = [want] if want else [v for group in get(base)["versions"].values() for v in group]
+fallback = None
+for v in versions[:8]:
+    builds = get(base + "/versions/" + v + "/builds")
+    if not builds: continue
+    stable = [b for b in builds if b["channel"] in ("STABLE", "RECOMMENDED")]
+    newest = lambda l: max(l, key=lambda b: b["id"])
+    if stable:
+        b = newest(stable); break
+    fallback = fallback or (v, newest(builds))
+else:
+    if not fallback: sys.exit("no builds found")
+    v, b = fallback
+d = b["downloads"]["server:default"]
+print(v, b["channel"], d["url"], d["checksums"]["sha256"])
+PY
+) || die "Could not find a $1 build ${GVER:+for $GVER}."
+  local channel url sum; read -r GVER channel url sum <<<"$out"
+  [[ $channel == STABLE || $channel == RECOMMENDED ]] || warn "$1 $GVER has no stable build yet, using a $channel build."
+  dl "$url" -o "$GDIR/server.jar"
+  echo "$sum  $GDIR/server.jar" | sha256sum -c - >/dev/null || die "Checksum of the downloaded $1 jar is wrong."
+}
+
+install_mc_files() { # fills GDIR with the server, sets GVER, JAVA_BIN, RUNCMD
+  local jv=25 v
+  pkg_install python3 >/dev/null
+  case $GAME in
+    velocity) fill_download velocity ;;
+    bungeecord) GVER=latest; dl https://hub.spigotmc.org/jenkins/job/BungeeCord/lastSuccessfulBuild/artifact/bootstrap/target/BungeeCord.jar -o "$GDIR/server.jar" ;;
+    paper|folia) fill_download "$GAME"; jv=$(mc_java_for "$GVER") ;;
+    *) GVER=${GVER:-$(mc_latest)}; jv=$(mc_java_for "$GVER") ;;
+  esac
+  install_game_java "$jv"
+  local mem="-Xms${GRAM}G -Xmx${GRAM}G"
+  case $GAME in
+    purpur) dl "https://api.purpurmc.org/v2/purpur/$GVER/latest/download" -o "$GDIR/server.jar" ;;
+    fabric)
+      local loader inst
+      loader=$(jget https://meta.fabricmc.net/v2/versions/loader '[x for x in d if x["stable"]][0]["version"]')
+      inst=$(jget https://meta.fabricmc.net/v2/versions/installer '[x for x in d if x["stable"]][0]["version"]')
+      dl "https://meta.fabricmc.net/v2/versions/loader/$GVER/$loader/$inst/server/jar" -o "$GDIR/server.jar" ;;
+    spigot|bukkit)
+      info "Building $GAME $GVER with BuildTools (10-20 minutes)"
+      local b=/opt/mcdevs/buildtools; install -d -o "$GAME_USER" -g "$GAME_USER" "$b"
+      dl https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar -o "$b/BuildTools.jar"
+      chown "$GAME_USER:$GAME_USER" "$b/BuildTools.jar"
+      local t=spigot; [[ $GAME == bukkit ]] && t=craftbukkit
+      ( GDIR=$b; as_game "$JAVA_BIN" -Xmx1G -jar BuildTools.jar --rev "$GVER" --compile "$t" >"$b/build.log" 2>&1 ) || die "BuildTools failed, see $b/build.log"
+      local jar; jar=$(ls -t "$b/$t-"*.jar | head -1); install -m 644 "$jar" "$GDIR/server.jar" ;;
+    forge|neoforge)
+      local url
+      if [[ $GAME == forge ]]; then
+        v=$(jget https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json "d['promos'].get('$GVER-recommended') or d['promos'].get('$GVER-latest') or ''")
+        [[ -n $v ]] || die "Forge has no build for Minecraft $GVER."
+        url="https://maven.minecraftforge.net/net/minecraftforge/forge/$GVER-$v/forge-$GVER-$v-installer.jar"
+      else
+        v=$(dl https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml | python3 -c 'import re,sys
+mc=sys.argv[1].split(".");
+if mc[0]=="1": pre="%s.%s." % (mc[1], mc[2] if len(mc)>2 else "0")
+else: pre="%s.%s.%s." % (mc[0], mc[1], mc[2] if len(mc)>2 else "0")
+vs=[v for v in re.findall(r"<version>([^<]+)</version>", sys.stdin.read()) if v.startswith(pre)]
+vs.sort(key=lambda v:("-" not in v, [int(x) for x in re.findall(r"\d+", v)]))
+print(vs[-1] if vs else "")' "$GVER")
+        [[ -n $v ]] || die "NeoForge has no build for Minecraft $GVER."
+        [[ $v != *-* ]] || warn "NeoForge $v is a beta build (no stable one for $GVER yet)."
+        url="https://maven.neoforged.net/releases/net/neoforged/neoforge/$v/neoforge-$v-installer.jar"
+      fi
+      dl "$url" -o "$GDIR/installer.jar"; chown -R "$GAME_USER:$GAME_USER" "$GDIR"
+      as_game "$JAVA_BIN" -jar installer.jar --installServer >"$GDIR/installer.log" 2>&1 || die "$GAME installer failed, see $GDIR/installer.log"
+      rm -f "$GDIR/installer.jar" ;;
+  esac
+  if [[ -f $GDIR/run.sh ]]; then
+    echo "$mem" > "$GDIR/user_jvm_args.txt"
+    RUNCMD="export PATH=$(dirname "$JAVA_BIN"):\$PATH; exec bash run.sh nogui"
+  else
+    local jar=server.jar
+    [[ -f $GDIR/server.jar ]] || jar=$(cd "$GDIR" && ls forge-*.jar 2>/dev/null | head -1)
+    [[ -n $jar ]] || die "No server jar was produced for $GAME $GVER."
+    local nogui=nogui; is_proxy "$GAME" && nogui=""
+    RUNCMD="exec $JAVA_BIN $mem -jar $jar $nogui"
+  fi
+}
+
+mc_config() { # basic config: EULA, and sensible server.properties (Secure only tunes them)
+  is_proxy "$GAME" && return 0
+  echo "eula=true" > "$GDIR/eula.txt"
+  [[ $1 == 1 ]] || return 0
+  [[ -f $GDIR/server.properties ]] || printf 'view-distance=8\nsimulation-distance=6\nenable-command-block=false\nmax-players=20\nmotd=%s server\nwhite-list=false\nonline-mode=true\n' "$GNAME" > "$GDIR/server.properties"
+}
+
+steam_install() { # APPID -> installs/updates into GDIR (anonymous login)
+  if [[ $FAMILY == debian ]]; then pkg_install lib32gcc-s1 >/dev/null; else pkg_install glibc.i686 libstdc++.i686 >/dev/null; fi
+  if [[ ! -x $STEAMCMD_DIR/steamcmd.sh ]]; then
+    install -d -o "$GAME_USER" -g "$GAME_USER" "$STEAMCMD_DIR"
+    dl https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar -xz -C "$STEAMCMD_DIR"
+    chown -R "$GAME_USER:$GAME_USER" "$STEAMCMD_DIR"
+  fi
+  info "Downloading the game with SteamCMD (can take a long time)"
+  local t; for t in 1 2 3; do   # SteamCMD often fails on its very first run while it updates itself
+    as_game "$STEAMCMD_DIR/steamcmd.sh" +force_install_dir "$GDIR" +login anonymous +app_update "$1" validate +quit && return 0
+  done
+  die "SteamCMD could not download app $1."
+}
+
+install_steam_files() {
+  GVER=steam
+  case $GAME in
+    rust)
+      steam_install 258550
+      pkg_install libsdl2-2.0-0 >/dev/null 2>&1 || true
+      RUNCMD="export LD_LIBRARY_PATH=$GDIR:$GDIR/RustDedicated_Data/Plugins/x86_64; exec ./RustDedicated -batchmode +server.port 28015 +server.queryport 28017 +server.identity $GNAME +server.hostname \"$GNAME\" +server.maxplayers 50 +server.worldsize 3500 +server.saveinterval 300 +rcon.ip 127.0.0.1 +rcon.port 28016 +rcon.web 1 +rcon.password $GPASS -logfile -" ;;
+    palworld)
+      steam_install 2394010
+      local cfg="$GDIR/Pal/Saved/Config/LinuxServer"; mkdir -p "$cfg"
+      if [[ ! -s $cfg/PalWorldSettings.ini && -f $GDIR/DefaultPalWorldSettings.ini ]]; then
+        sed -n '/^\[/,$p' "$GDIR/DefaultPalWorldSettings.ini" | sed "s/AdminPassword=\"[^\"]*\"/AdminPassword=\"$GPASS\"/" > "$cfg/PalWorldSettings.ini"
+      fi
+      RUNCMD="exec ./PalServer.sh -port=8211 -useperfthreads -NoAsyncLoadingThread -UseMultithreadForDS" ;;
+    valheim)
+      steam_install 896660
+      pkg_install libatomic1 >/dev/null 2>&1 || pkg_install libatomic >/dev/null 2>&1 || true
+      RUNCMD="export LD_LIBRARY_PATH=$GDIR/linux64 SteamAppId=892970; exec ./valheim_server.x86_64 -nographics -batchmode -name \"$GNAME\" -port 2456 -world Dedicated -password $GPASS -public 1 -savedir $GDIR/saves" ;;
+    cs2)
+      steam_install 730
+      install -d /opt/mcdevs/home/.steam/sdk64; ln -sf "$STEAMCMD_DIR/linux64/steamclient.so" /opt/mcdevs/home/.steam/sdk64/steamclient.so
+      chown -R "$GAME_USER:$GAME_USER" /opt/mcdevs/home
+      RUNCMD="exec ./game/cs2.sh -dedicated -port 27015 +map de_dust2 +sv_setsteamaccount $GSLT" ;;
+  esac
+}
+
+install_fivem_files() {
+  pkg_install python3 xz-utils >/dev/null 2>&1 || pkg_install python3 xz >/dev/null
+  local url; url=$(jget https://changelogs-live.fivem.net/api/changelog/versions/linux/server 'd["recommended_download"]')
+  GVER=$(jget https://changelogs-live.fivem.net/api/changelog/versions/linux/server 'd["recommended"]')
+  mkdir -p "$GDIR/fxserver"; dl "$url" | tar -xJ -C "$GDIR/fxserver"
+  git clone -q --depth 1 https://github.com/citizenfx/cfx-server-data.git "$GDIR/server-data"
+  cat > "$GDIR/server-data/server.cfg" <<EOF
+# FiveM server config (${BRAND}). Restart after editing: mcdevs-panel game restart $GNAME
+endpoint_add_tcp "0.0.0.0:30120"   # game port (TCP)
+endpoint_add_udp "0.0.0.0:30120"   # game port (UDP)
+sv_hostname "$GNAME"               # name shown in the server list
+sv_maxclients 32                   # player slots
+ensure mapmanager
+ensure chat
+ensure spawnmanager
+ensure sessionmanager
+ensure basic-gamemode
+ensure hardcap
+sv_licenseKey "$FIVEM_KEY"         # your key from keymaster.fivem.net (secret)
+EOF
+  chmod 600 "$GDIR/server-data/server.cfg"
+  RUNCMD="cd server-data && exec ../fxserver/run.sh +exec server.cfg"
+}
+
+game_unit() { # NAME RESTART(0|1)
+  local n=$1 restart=no; [[ $2 == 1 ]] && restart=always
+  cat > "/etc/systemd/system/mcdevs-$n.socket" <<EOF
+# console input of $n (managed by ${BRAND} installer)
+[Socket]
+ListenFIFO=/run/mcdevs-$n.in
+SocketUser=root
+SocketMode=0600
+RemoveOnStop=true
+EOF
+  cat > "/etc/systemd/system/mcdevs-$n.service" <<EOF
+# game server $n (managed by ${BRAND} installer)
+[Unit]
+Description=Game server $n
+After=network-online.target mcdevs-$n.socket
+Wants=network-online.target
+Requires=mcdevs-$n.socket
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+User=$GAME_USER
+Group=$GAME_USER
+Environment=HOME=/opt/mcdevs/home
+WorkingDirectory=$GAME_ROOT/$n
+ExecStart=/bin/bash $GAME_ROOT/$n/start.sh
+Sockets=mcdevs-$n.socket
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+KillSignal=SIGINT
+SuccessExitStatus=130 143
+TimeoutStopSec=120
+Restart=$restart
+RestartSec=10s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+}
+
+install_game() { # RELIABLE(0|1)
+  local reliable=$1
+  id "$GAME_USER" >/dev/null 2>&1 || useradd -r -M -d /opt/mcdevs/home -s /usr/sbin/nologin "$GAME_USER"
+  install -d -m 755 /opt/mcdevs "$GAME_ROOT" "$GAME_CONF"
+  install -d -o "$GAME_USER" -g "$GAME_USER" -m 750 /opt/mcdevs/home
+  GDIR="$GAME_ROOT/$GNAME"; [[ ! -e $GDIR ]] || die "$GDIR already exists (left from an earlier try?). Check it, then remove it."
+  install -d -o "$GAME_USER" -g "$GAME_USER" -m 750 "$GDIR"
+  info "Installing $GAME server '$GNAME'"
+  if is_mc "$GAME"; then install_mc_files; mc_config "$reliable"
+  elif is_steam "$GAME"; then install_steam_files
+  else install_fivem_files; fi
+  printf '#!/usr/bin/env bash\n# start command of %s. Change flags here, then: mcdevs-panel game restart %s\ncd "$(dirname "$0")" || exit 1\n%s\n' "$GNAME" "$GNAME" "$RUNCMD" > "$GDIR/start.sh"
+  chmod 750 "$GDIR/start.sh"; chown -R "$GAME_USER:$GAME_USER" "$GDIR"
+  printf 'GAME=%s\nVERSION=%s\nRELIABLE=%s\n' "$GAME" "$GVER" "$reliable" > "$GAME_CONF/$GNAME.conf"
+  local m; for m in ${MODS//,/ }; do game_addmod "$GNAME" "$m"; done
+  game_unit "$GNAME" "$reliable"
+  if (( reliable )); then systemctl enable "mcdevs-$GNAME" >/dev/null 2>&1; fi
+  systemctl start "mcdevs-$GNAME"
+  sleep 8
+  systemctl is-active --quiet "mcdevs-$GNAME" || warn "The server is not running. Look at: journalctl -u mcdevs-$GNAME -n 50"
+  [[ $GAME != valheim ]] || cred "Valheim join password: $GPASS"
+  [[ $GAME != rust && $GAME != palworld ]] || cred "$GAME admin/RCON password: $GPASS"
+  local p; for p in $(game_ports "$GAME"); do fw_add "$p"; done
+  ok "$GAME $GVER installed in $GDIR"
+}
+
+# ---------- managing game servers: mcdevs-panel game ... ----------
+game_load() { # NAME -> sets GAME, GDIR
+  [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ && -f $GAME_CONF/$1.conf ]] || die "No game server called '$1'. Installed: $(game_names | tr '\n' ' ')"
+  GAME=$(sed -n 's/^GAME=//p' "$GAME_CONF/$1.conf"); GNAME=$1; GDIR="$GAME_ROOT/$1"
+}
+game_addmod() { # NAME URL -> Minecraft plugin/mod jar, downloaded as the game user
+  local n=$1 url=$2 sub file g
+  g=$(sed -n 's/^GAME=//p' "$GAME_CONF/$n.conf" 2>/dev/null)
+  case $g in fabric|forge|neoforge) sub=mods ;; paper|folia|purpur|spigot|bukkit|velocity|bungeecord) sub=plugins ;; *) die "Adding mods by link works for Minecraft only." ;; esac
+  file=${url%%\?*}; file=${file##*/}
+  [[ $url == https://* && $file =~ ^[A-Za-z0-9._+-]+\.jar$ ]] || die "Give an https link that ends in .jar (got: $url)"
+  install -d -o "$GAME_USER" -g "$GAME_USER" "$GAME_ROOT/$n/$sub"
+  ( GDIR="$GAME_ROOT/$n/$sub"; as_game curl -fsSL -A "$UA" -o "$file" "$url" ) || die "Download failed: $url"
+  ok "Added $sub/$file (restart the server to load it)"
+}
+
+game_excludes() { # things that can be downloaded again, so they stay out of backups
+  local x=(./steamapps ./logs ./cache ./.fabric ./crash-reports)
+  case $1 in
+    rust)     x+=(./RustDedicated_Data ./Bundles) ;;
+    palworld) x+=(./Engine ./Pal/Content ./Pal/Binaries) ;;
+    cs2)      x+=(./game/bin ./game/core './game/csgo/*.vpk' ./game/csgo/maps ./game/csgo/bin ./game/csgo/panorama ./game/csgo/resource ./game/csgo_imported ./game/csgo_community_addons ./game/csgo_lv) ;;
+    valheim)  x+=(./valheim_server_Data) ;;
+    fivem)    x+=(./fxserver ./server-data/cache) ;;
+    *)        x+=(./libraries ./versions './*.jar') ;;
+  esac
+  printf -- '--exclude=%s\n' "${x[@]}"
+}
+
+backup_room() { # SRC -> fails if the backup disk has less free space than the source takes
+  local need free; need=$(du -sk "$1" 2>/dev/null | cut -f1); free=$(df -Pk "$GAME_BACKUPS" | awk 'NR==2{print $4}')
+  (( free > ${need:-0} / 2 + 102400 ))
+}
+prune_backups() { ls -1t "$GAME_BACKUPS/$1"-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f --; }
+
+backup_one_game() { # NAME -> stops the server for a consistent copy and ALWAYS starts it again
+  local n=$1 was=0 out rc=0 ex=() g
+  g=$(sed -n 's/^GAME=//p' "$GAME_CONF/$n.conf")
+  out="$GAME_BACKUPS/$n-$(date +%Y%m%d-%H%M%S).tar.gz"
+  mapfile -t ex < <(game_excludes "$g")
+  # steam games: the excluded game files are most of the folder, so do not count them
+  if is_mc "$g"; then backup_room "$GAME_ROOT/$n" || { warn "Backup of $n skipped: not enough free disk space."; return 1; }; fi
+  if systemctl is-active --quiet "mcdevs-$n"; then was=1; systemctl stop "mcdevs-$n" 2>/dev/null; fi
+  tar -czf "$out" --anchored --no-wildcards-match-slash "${ex[@]}" -C "$GAME_ROOT/$n" . || rc=$?
+  (( was )) && { systemctl start "mcdevs-$n" || warn "Could not start $n again after its backup!"; }
+  if (( rc )) || ! tar -tzf "$out" >/dev/null 2>&1; then rm -f "$out"; warn "Backup of $n failed."; return 1; fi
+  chmod 600 "$out"; prune_backups "$n"; ok "World backup: $out"
+}
+
+# Servers that run inside a panel. Wings: the container is paused while its folder is copied. Crafty and PufferPanel:
+# copied while running (stop the server in the panel first if you need a guaranteed clean copy).
+backup_panel_data() {
+  local kind root d sd n out rc fail=0 paused
+  local roots=()
+  [[ -d /var/lib/pterodactyl/volumes ]] && roots+=("wings:/var/lib/pterodactyl/volumes")
+  [[ -d /var/lib/pelican/volumes ]] && roots+=("wings:/var/lib/pelican/volumes")
+  [[ -d /var/opt/minecraft/crafty/crafty-4/servers ]] && roots+=("crafty:/var/opt/minecraft/crafty/crafty-4/servers")
+  [[ -d /var/lib/pufferpanel/servers ]] && roots+=("pufferpanel:/var/lib/pufferpanel/servers")
+  for d in "${roots[@]}"; do
+    kind=${d%%:*}; root=${d#*:}
+    for sd in "$root"/*/; do
+      [[ -d $sd ]] || continue
+      n=$(basename "$sd"); [[ $n == .* ]] && continue
+      out="$GAME_BACKUPS/$kind-$n-$(date +%Y%m%d-%H%M%S).tar.gz"; rc=0; paused=0
+      backup_room "$sd" || { warn "Backup of $kind server $n skipped: not enough free disk space."; fail=1; continue; }
+      if [[ $kind == wings ]] && command -v docker >/dev/null 2>&1 && docker pause "$n" >/dev/null 2>&1; then paused=1; fi
+      tar -czf "$out" --warning=no-file-changed -C "$sd" . || rc=$?
+      (( paused )) && { docker unpause "$n" >/dev/null 2>&1 || warn "Could not unpause container $n!"; }
+      if (( rc > 1 )) || ! tar -tzf "$out" >/dev/null 2>&1; then rm -f "$out"; warn "Backup of $kind server $n failed."; fail=1; continue; fi
+      chmod 600 "$out"; prune_backups "$kind-$n"; ok "World backup: $out"
+    done
+  done
+  return $fail
+}
+
+games_backup() { # [NAME|all]
+  local n fail=0 old; old=$(umask); umask 077
+  install -d -m 700 "$BACKUP_DIR" "$GAME_BACKUPS"
+  if [[ -n ${1:-} && $1 != all ]]; then game_load "$1"; backup_one_game "$1" || fail=1
+  else
+    for n in $(game_names); do backup_one_game "$n" || fail=1; done
+    backup_panel_data || fail=1
+  fi
+  umask "$old"; return $fail
+}
+
+game_restore() { # NAME FILE -> unpacks a backup over the server folder, as the game user
+  game_load "$1"
+  local f=$2 a
+  [[ -f $f ]] || f="$GAME_BACKUPS/$2"
+  [[ -f $f ]] && tar -tzf "$f" >/dev/null 2>&1 || die "Not a readable backup: $2"
+  warn "This overwrites the files of '$1' with the ones in $(basename "$f")."
+  if (( ! YES )); then ask a "Type restore to confirm" ""; [[ $a == restore ]] || die "Cancelled."; fi
+  local was=0; if systemctl is-active --quiet "mcdevs-$1"; then was=1; systemctl stop "mcdevs-$1" 2>/dev/null; fi
+  runuser -u "$GAME_USER" -- tar -xzf - -C "$GDIR" < "$f" || die "Restore failed, the server was left stopped."
+  (( was )) && systemctl start "mcdevs-$1"
+  ok "Restored $1"
+}
+
+do_game() { # mcdevs-panel game list|start|stop|restart|logs|console|update|backup|restore|addmod NAME
+  local act=${SUBARG:-list} n=$SUBARG2
+  case $act in
+    list) for n in $(game_names); do printf '  %-16s %-10s %s\n' "$n" "$(sed -n 's/^GAME=//p' "$GAME_CONF/$n.conf")" "$(svc_state "mcdevs-$n")"; done ;;
+    start|stop|restart) game_load "$n"; systemctl "$act" "mcdevs-$n"; ok "$n: $act done" ;;
+    logs) game_load "$n"; journalctl -u "mcdevs-$n" -n 100 --no-pager ;;
+    console) game_load "$n"; [[ -n $SUBARG3 ]] || die "Usage: mcdevs-panel game console NAME \"command\""; systemctl is-active --quiet "mcdevs-$n" || die "$n is not running."; printf '%s\n' "$SUBARG3" > "/run/mcdevs-$n.in"; ok "Sent. See: mcdevs-panel game logs $n" ;;
+    update)
+      game_load "$n"; is_steam "$GAME" || die "Updating works for SteamCMD games. For Minecraft, replace server.jar in $GDIR after a backup."
+      local id; case $GAME in rust) id=258550 ;; palworld) id=2394010 ;; valheim) id=896660 ;; cs2) id=730 ;; esac
+      games_backup "$n" || die "Backup failed, nothing was changed."
+      game_load "$n"; systemctl stop "mcdevs-$n" 2>/dev/null; steam_install "$id"; systemctl start "mcdevs-$n"; ok "$n updated" ;;
+    backup) games_backup "${n:-all}" ;;
+    restore) [[ -n $SUBARG3 ]] || die "Usage: mcdevs-panel game restore NAME FILE"; game_restore "$n" "$SUBARG3" ;;
+    addmod) game_load "$n"; game_addmod "$n" "$SUBARG3" ;;
+    *) die "Usage: mcdevs-panel game list|start|stop|restart|logs|console|update|backup|restore|addmod NAME" ;;
+  esac
+}
+
+# ---------- SSH security ----------
+harden_ssh() {
+  local conf=/etc/ssh/sshd_config drop=/etc/ssh/sshd_config.d/00-mcdevs.conf keys="" a f u
+  [[ -f $conf ]] || { warn "No SSH server config found, skipping SSH hardening."; return 0; }
+  for u in root "${SUDO_USER:-}"; do
+    [[ -n $u ]] || continue
+    f="$(getent passwd "$u" | cut -d: -f6)/.ssh/authorized_keys"
+    [[ -s $f ]] && grep -qE '^[^#]*(ssh-(rsa|ed25519)|ecdsa-)' "$f" && keys+="$u "
+  done
+  if [[ -z $SSH_KEYS_ONLY ]]; then
+    SSH_KEYS_ONLY=0
+    if [[ -n $keys ]] && (( ! YES )); then ask a "SSH keys found for: $keys. Turn OFF password login? Test your key first (y/n)" "n"; [[ $a =~ ^[Yy] ]] && SSH_KEYS_ONLY=1; fi
+  fi
+  if [[ $SSH_KEYS_ONLY == 1 && -z $keys ]]; then warn "No SSH key is installed, so password login stays on (otherwise you would be locked out)."; SSH_KEYS_ONLY=0; fi
+  local body="# ${BRAND} SSH hardening
+PermitEmptyPasswords no
+MaxAuthTries 5
+LoginGraceTime 30
+X11Forwarding no"
+  if [[ $SSH_KEYS_ONLY == 1 ]]; then body+=$'\nPasswordAuthentication no\nChallengeResponseAuthentication no\nPermitRootLogin prohibit-password'; fi
+  cp -p "$conf" "$conf.mcdevs-bak"
+  # first value wins in sshd, so ours has to come before cloud-init's files and the main config
+  if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$conf"; then
+    mkdir -p /etc/ssh/sshd_config.d; printf '%s\n' "$body" > "$drop"
+  else
+    sed -i '/^# mcdevs-ssh-begin$/,/^# mcdevs-ssh-end$/d' "$conf"
+    { printf '# mcdevs-ssh-begin\n%s\n# mcdevs-ssh-end\n' "$body"; cat "$conf"; } > "$conf.mcdevs-new" && cat "$conf.mcdevs-new" > "$conf"; rm -f "$conf.mcdevs-new"
+  fi
+  mkdir -p /run/sshd
+  mkdir -p /run/sshd   # socket activation (Ubuntu): without it sshd -t fails before the first login
+  if ! sshd -t >/dev/null 2>&1; then
+    rm -f "$drop"; cp -p "$conf.mcdevs-bak" "$conf"; warn "sshd rejected the hardening, the old SSH config was restored."; return 0
+  fi
+  # try-: with socket activation (Ubuntu) no daemon is running and the next connection reads the new config anyway
+  systemctl try-reload-or-restart ssh >/dev/null 2>&1 || systemctl try-reload-or-restart sshd >/dev/null 2>&1 || warn "Reload SSH yourself: systemctl reload sshd"
+  ok "SSH hardened ($([[ $SSH_KEYS_ONLY == 1 ]] && echo 'keys only, password login off' || echo 'password login still on'))"
+}
+
+# ---------- panel package: node, config and allocations ----------
+setup_node() {
+  local fqdn=${DOMAIN[pterodactyl]} scheme=https mem disk out id
+  [[ ${URL[pterodactyl]} == https://* ]] || { scheme=http; warn "No SSL certificate yet, the node is set up with http."; }
+  mem=$(awk '/^MemTotal/{printf "%d", $2/1024-1536}' /proc/meminfo); (( mem < 1024 )) && mem=1024
+  disk=$(df -Pm /var/lib | awk 'NR==2{printf "%d", $4*0.8}')
+  artisan pterodactyl p:location:make --no-interaction --short=main --long=Main >/dev/null || { warn "Could not create a location. Create the node in the panel."; return 1; }
+  out=$(artisan pterodactyl p:node:make --no-interaction --name=node1 --description="$BRAND node" --locationId=1 --fqdn="$fqdn" --public=1 --scheme="$scheme" --proxy=0 --maintenance=0 \
+    --maxMemory="$mem" --overallocateMemory=0 --maxDisk="$disk" --overallocateDisk=0 --uploadSize=100 --daemonListeningPort="$WINGS_PORT" --daemonSFTPPort="$SFTP_PORT" --daemonBase=/var/lib/pterodactyl/volumes) \
+    || { warn "Could not create the node: $out"; return 1; }
+  id=$(grep -oE 'id of [0-9]+' <<<"$out" | grep -oE '[0-9]+' || true); [[ -n $id ]] || { warn "Could not read the node id. Finish the node in the panel."; return 1; }
+  mkdir -p /etc/pterodactyl
+  ( umask 077; artisan pterodactyl p:node:configuration "$id" > /etc/pterodactyl/config.yml ) || { warn "Could not write the Wings config."; return 1; }
+  local ports=() p
+  for p in $(game_ports "${GAME:-paper}"); do ports+=("${p%/*}"); done
+  local ip=$SERVER_IP; [[ " $(hostname -I) " == *" $ip "* ]] || ip=$(hostname -I | awk '{print $1}')
+  MC_IP=$ip MC_NODE=$id MC_PORTS="${ports[*]}" add_allocations || warn "Add allocations in the panel: Admin > Nodes > node1 > Allocation."
+  for p in $(game_ports "${GAME:-paper}"); do fw_add "$p"; done
+  systemctl restart wings && sleep 3 && systemctl is-active --quiet wings && ok "Node created and Wings is running" || warn "Wings is not running. Look at: journalctl -u wings -n 50"
+}
+add_allocations() { # the panel has no artisan command for this, so it goes through its own Laravel bootstrap
+  as_web env MC_DIR=/var/www/pterodactyl MC_IP="$MC_IP" MC_NODE="$MC_NODE" MC_PORTS="$MC_PORTS" php -r '
+    chdir(getenv("MC_DIR")); require "vendor/autoload.php"; $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    foreach (array_unique(explode(" ", getenv("MC_PORTS"))) as $port) {
+      Illuminate\Support\Facades\DB::table("allocations")->insertOrIgnore(["node_id" => (int) getenv("MC_NODE"), "ip" => getenv("MC_IP"), "port" => (int) $port, "created_at" => now(), "updated_at" => now()]);
+    }'
+}
+
+write_handover() {
+  ( umask 077; {
+    echo "# Server handover - $BRAND"
+    echo
+    echo "- Server IP: $SERVER_IP (SSH port $(ssh_port))"
+    echo "- Logins and passwords: $CRED (root only). Save them, then delete that file."
+    echo "- Install log: $LOG"
+    echo
+    if [[ $PACKAGE == panel ]]; then
+      echo "## Panel"
+      echo "- Open ${URL[pterodactyl]} and sign in with the admin account from the logins file."
+      echo "- Create a game server: Admin > Servers > Create New. Pick owner, node1, a free allocation and the egg for your game, then set memory and disk."
+      echo "- Game not in the list? Admin area > import its egg, then add the port it needs under Nodes > node1 > Allocation and open it in the firewall."
+      echo "- Mods and plugins: open the server in the panel > Files, upload into plugins/ or mods/, restart."
+      echo "- Restart schedule: server > Schedules > new schedule > task 'Send power action: restart'."
+    else
+      local n=$GNAME
+      echo "## Your $GAME server '$n'"
+      echo "- Files: $GAME_ROOT/$n"
+      echo "- Ports open: $(game_ports "$GAME")"
+      echo "- Status: mcdevs-panel game list"
+      echo "- Start / stop / restart: mcdevs-panel game restart $n"
+      echo "- Log: mcdevs-panel game logs $n"
+      echo "- Console command: mcdevs-panel game console $n \"say hello\""
+      echo "- Add a mod or plugin: mcdevs-panel game addmod $n https://.../file.jar  (Minecraft)"
+      [[ $PACKAGE == secure ]] && echo "- Restarts by itself after a crash or reboot."
+    fi
+    if [[ $OPT_BACKUP == 1 ]]; then
+      echo
+      echo "## Backups"
+      echo "- Every night at 04:00 into $GAME_BACKUPS (7 kept per server). Standalone servers are stopped for the copy, then started."
+      echo "- Back up now: mcdevs-panel game backup all"
+      echo "- Restore (standalone server): mcdevs-panel game restore NAME FILE"
+      echo "- They are on the same disk as the server. Copy them somewhere else from time to time."
+    fi
+  } > "$HANDOVER" )
+  ok "Handover guide: $HANDOVER"
+}
+
+run_game_package() { # quick | secure
+  local reliable=0; [[ $PACKAGE == secure ]] && reliable=1
+  WEBSERVER=${WEBSERVER:-}; OPT_FW=1; OPT_F2B=1; OPT_DOCKER=0; OPT_SSL=0; OPT_BACKUP=$reliable; GAME_PORTS=none
+  [[ $OPT_SWAP == __ask__ ]] && OPT_SWAP=2
+  game_check
+  detect_public_ip
+  echo; echo "${CW}Plan${C0}: package $PACKAGE | game $GAME ${GVER:-latest} as '$GNAME' | ports $(game_ports "$GAME") | firewall + Fail2ban + SSH hardening$( ((reliable)) && echo ' | auto-restart + nightly backups')"
+  local a; ask a "Start the installation? (y/n)" "y"; [[ $a =~ ^[Yy] ]] || die "Cancelled."
+  choose_ip
+  start_log
+  install_base
+  setup_swap
+  install_game "$reliable"
+  detect_installed; HAD_PANELS=$(( ${#INSTALLED[@]} + $(game_names | grep -cvx "$GNAME" || true) ))
+  setup_firewall
+  setup_fail2ban
+  harden_ssh
+  install_self
+  install_backup_job
+  write_handover
+  echo; ok "$PACKAGE package done. Read $HANDOVER"
+}
+
 # ---------- main ----------
 main() {
   parse_args "$@"
@@ -1605,24 +2440,42 @@ main() {
   detect_webserver
   case $SUBCMD in
     backup) do_backup; exit 0 ;;
+    games-backup) games_backup "${SUBARG:-all}"; exit $? ;;
+    game) do_game; exit 0 ;;
     update) do_update; exit 0 ;;
     migrate-v2) do_migrate_v2; exit 0 ;;
     status) show_status; exit 0 ;;
     user)   do_user; exit 0 ;;
     plugin) do_plugin; exit 0 ;;
-    uninstall) do_uninstall; exit 0 ;;
+    uninstall) if [[ $SUBARG == script ]]; then do_uninstall_script; else SUBARG2=$SUBARG; do_uninstall; fi; exit 0 ;;
     self-update) self_update; exit 0 ;;
     manage) banner; manage_menu || true; exit 0 ;;
   esac
   banner
   detect_installed
-  if (( ${#INSTALLED[@]} )) && [[ -z $PANELS && $NO_PANELS == 0 ]] && (( ! YES )) && [[ -r /dev/tty ]]; then
+  if (( ${#INSTALLED[@]} || $(game_names | wc -l) )) && [[ -z $PANELS$PACKAGE && $NO_PANELS == 0 ]] && (( ! YES )) && [[ -r /dev/tty ]]; then
     manage_menu && exit 0   # returns 1 only when the user picked "install another panel"
   fi
+  if [[ -z $PACKAGE && -z $PANELS && $NO_PANELS == 0 ]] && (( ! YES && ! ${#INSTALLED[@]} )) && [[ -r /dev/tty ]]; then
+    local c; printf '  1) Quick Install      one game server, firewall, SSH security\n  2) Secure & Reliable  + auto-restart, nightly backups\n  3) Panel Included     Pterodactyl + Wings + SSL\n  4) Panels only        choose panels and extras yourself\n' >/dev/tty
+    ask c "Package" "4"
+    case $c in 1) PACKAGE=quick ;; 2) PACKAGE=secure ;; 3) PACKAGE=panel ;; 4) ;; *) die "Invalid choice: $c" ;; esac
+  fi
+  case $PACKAGE in
+    ""|quick|secure) ;;
+    panel)
+      (( ! ${#INSTALLED[@]} )) || die "The panel package is for a server with no panel yet."
+      PANELS="pterodactyl wings"; OPT_SSL=1; OPT_FW=1; OPT_F2B=1; OPT_BACKUP=1; GAME_PORTS=${GAME_PORTS:-25565-25665}
+      [[ $OPT_JAVA == __ask__ ]] && OPT_JAVA=""; [[ $OPT_SWAP == __ask__ ]] && OPT_SWAP=2
+      [[ ${WEBSERVER:-nginx} != caddy ]] || die "The panel package needs nginx or apache (Wings uses the certbot certificate)."
+      [[ -z $GAME || " $GAMES " == *" $GAME "* ]] || die "Unknown game: $GAME"
+      if [[ -z ${DOMAIN[__first]:-} ]]; then local d=""; ask d "Panel domain (must already point at this server)" ""; [[ -n $d ]] || die "The panel package includes SSL, so it needs --domain."; DOMAIN[__first]=$d; fi ;;
+    *) die "--package must be quick, secure or panel." ;;
+  esac
+  if [[ $PACKAGE == quick || $PACKAGE == secure ]]; then run_game_package; return 0; fi
+  HAD_PANELS=$(( ${#INSTALLED[@]} + $(game_names | wc -l) ))
   choose_panels; validate_panels; collect_answers; confirm_plan
-  mkdir -p "$(dirname "$LOG")"; exec > >(tee -a "$LOG") 2>&1
-  touch "$CRED"; chmod 600 "$CRED"   # append, never wipe logins from an earlier run
-  cred "# ${BRAND} panel installer - $(date -u +%FT%TZ) - keep this file private"
+  start_log
 
   install_base
   setup_swap
@@ -1635,10 +2488,18 @@ main() {
   has crafty        && install_crafty
   has pufferpanel   && install_pufferpanel
   has amp           && install_amp
+  [[ $PACKAGE == panel ]] && { setup_node || true; }
   setup_firewall
   setup_fail2ban
+  [[ $PACKAGE == panel ]] && harden_ssh
   install_self
   install_backup_job
+  [[ $PACKAGE == panel ]] && write_handover
   summary
+}
+start_log() {
+  mkdir -p "$(dirname "$LOG")"; exec > >(tee -a "$LOG") 2>&1
+  touch "$CRED"; chmod 600 "$CRED"   # append, never wipe logins from an earlier run
+  cred "# ${BRAND} panel installer - $(date -u +%FT%TZ) - keep this file private"
 }
 main "$@"
