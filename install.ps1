@@ -230,16 +230,22 @@ function Set-CraftyPort([string]$port) { # Crafty writes config.json on its firs
 }
 
 # ---------- backup / update ----------
-function Protect-Dir($dir) { # only admins and SYSTEM: a SYSTEM task runs a script from here
-  if (Test-Path -LiteralPath $dir) {
-    # any user may create folders in ProgramData, so refuse one somebody else made first
-    if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Die "$dir is a link, refusing to use it." }
-    $owner = (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($owner -notin 'S-1-5-32-544','S-1-5-18') { Die "$dir is not owned by Administrators or SYSTEM. Check what is in it, remove it, then run again." }
-  } else { New-Item -ItemType Directory -Path $dir | Out-Null }
+function Test-OthersWrite($dir) { # can anyone besides admins, SYSTEM or TrustedInstaller change this folder?
+  $trusted = 'S-1-5-32-544','S-1-5-18','S-1-3-0','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+  $write = 0x500D0156   # write, append, delete, change permissions or owner, generic write/all
+  $rules = (Get-Acl -LiteralPath $dir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+  [bool]($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted -and ([int]$_.FileSystemRights -band $write) })
+}
+function Protect-Dir($dir) { # only admins and SYSTEM: SYSTEM tasks run code from these folders
   $acl = New-Object Security.AccessControl.DirectorySecurity
-  $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)') # replaces every permission
-  Set-Acl -LiteralPath $dir -AclObject $acl
+  $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+  if (-not (Test-Path -LiteralPath $dir)) { [IO.Directory]::CreateDirectory($dir, $acl) | Out-Null; return } # protected from the first moment
+  # locking a folder afterwards does not undo what somebody already put in it, so refuse it instead
+  if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Die "$dir is a link, refusing to use it." }
+  $owner = (Get-Acl -LiteralPath $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+  if ($owner -notin 'S-1-5-32-544','S-1-5-18' -or (Test-OthersWrite $dir)) {
+    Die "$dir can be changed by normal users, so its contents cannot be trusted. Copy your worlds out, run -Uninstall crafty (or remove the folder), then install again."
+  }
 }
 function Backup-Crafty {
   $app = Join-Path $CraftyRoot 'crafty-4'
